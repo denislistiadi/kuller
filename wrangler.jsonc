@@ -1,0 +1,94 @@
+// wrangler.jsonc
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "kuller-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+
+  // Workers Logs (Free: 200k events/hari, retensi 3 hari)
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+
+  // Plaintext non-secret vars ONLY (secrets wajib via .dev.vars / wrangler secret put)
+  "vars": {
+    "ALLOWED_ORIGINS": "http://localhost:3000,http://localhost:5173"
+  },
+
+  // D1 Database (Free: 5M read/hari, 100k write/hari, 5 GB)
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kuller-db",
+      // Placeholder aman untuk local dev & vitest-pool-workers; ganti setelah `wrangler d1 create kuller-db`
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Durable Objects (WAJIB new_sqlite_classes untuk Workers Free plan)
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SENDER_PACER",
+        "class_name": "SenderPacerDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SenderPacerDO"]
+    }
+  ],
+
+  // Cloudflare Queues (Free: 10k ops/hari, retensi fix 24 jam — JANGAN set message_retention_period)
+  // max_batch_size dikunci di 5 agar aman di bawah limit 50 subrequests/invocation pada Workers Free
+  "queues": {
+    "producers": [
+      {
+        "binding": "OTP_QUEUE",
+        "queue": "kuller-otp-queue"
+      },
+      {
+        "binding": "NOTIF_QUEUE",
+        "queue": "kuller-notif-queue"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "kuller-otp-queue",
+        "max_batch_size": 5,
+        "max_batch_timeout": 1,
+        "max_retries": 3
+      },
+      {
+        "queue": "kuller-notif-queue",
+        "max_batch_size": 5,
+        "max_batch_timeout": 5,
+        "max_retries": 5
+      }
+    ]
+  },
+
+  // Workers Rate Limiting Binding (period hanya mendukung 10 atau 60 detik)
+  "ratelimits": [
+    {
+      "name": "RL",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 100,
+        "period": 60
+      }
+    }
+  ],
+
+  // Workers Analytics Engine (Free: 100k data points/hari)
+  "analytics_engine_datasets": [
+    {
+      "binding": "METRICS",
+      "dataset": "kuller_metrics"
+    }
+  ]
+}

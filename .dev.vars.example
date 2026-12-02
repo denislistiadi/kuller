@@ -1,0 +1,5 @@
+# Base64-encoded 32-byte key untuk AES-256-GCM (generate: openssl rand -base64 32)
+OTP_ENC_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+# Random hex secret untuk bootstrap tenant pertama
+ADMIN_BOOTSTRAP_KEY="dev-bootstrap-key-replace-in-production"
