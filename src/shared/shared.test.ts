@@ -165,6 +165,46 @@ describe('log', () => {
     expect(input.authorization).toBe('Bearer secret-token')
   })
 
+  it('keeps diagnostic *_code fields and recipient_masked visible', () => {
+    const redacted = redactLogFields({
+      error_code: 'VALIDATION',
+      failure_code: 'TIMEOUT',
+      status_code: 429,
+      recipient_masked: '+62812****789',
+    })
+
+    expect(redacted).toEqual({
+      error_code: 'VALIDATION',
+      failure_code: 'TIMEOUT',
+      status_code: 429,
+      recipient_masked: '+62812****789',
+    })
+  })
+
+  it('redacts exact sensitive keys, OTP variants and sensitive Map entries', () => {
+    const redacted = redactLogFields({
+      code: '123456',
+      otp: '123456',
+      otp_code: '123456',
+      verification_code: '123456',
+      to: '+628123456789',
+      phone: '+628123456789',
+      recipient: '+628123456789',
+      map: new Map([['otp', '123456']]),
+    })
+
+    expect(redacted).toMatchObject({
+      code: REDACTED_VALUE,
+      otp: REDACTED_VALUE,
+      otp_code: REDACTED_VALUE,
+      verification_code: REDACTED_VALUE,
+      to: REDACTED_VALUE,
+      phone: REDACTED_VALUE,
+      recipient: REDACTED_VALUE,
+    })
+    expect(redacted['map']).toEqual([{ key: 'otp', value: REDACTED_VALUE }])
+  })
+
   it('handles circular references, Error values and bigint without throwing', () => {
     const circular: Record<string, unknown> = { safe: 1 }
     circular['self'] = circular
@@ -228,6 +268,10 @@ describe('crypto', () => {
     expect(timingSafeEqualStr('same-value', 'diff-value')).toBe(false)
     expect(timingSafeEqualStr('short', 'much-longer')).toBe(false)
     expect(timingSafeEqualStr('é', 'e')).toBe(false)
+  })
+
+  it('treats two empty strings as equal', () => {
+    expect(timingSafeEqualStr('', '')).toBe(true)
   })
 
   it('encrypts and decrypts AES-256-GCM payloads', async () => {

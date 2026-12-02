@@ -15,12 +15,15 @@ const SENSITIVE_KEYS: ReadonlySet<string> = new Set([
   'apikey',
   'cookie',
   'otp',
+  'otpcode',
+  'verificationcode',
   'code',
   'password',
   'token',
   'secret',
   'phone',
   'to',
+  'recipient',
   'credential',
   'credentials',
 ])
@@ -29,12 +32,10 @@ const SENSITIVE_WORDS: ReadonlySet<string> = new Set([
   'authorization',
   'cookie',
   'otp',
-  'code',
   'password',
   'token',
   'secret',
   'phone',
-  'to',
   'credential',
   'credentials',
 ])
@@ -98,10 +99,13 @@ function redactValue(value: unknown, seen: WeakSet<object>): unknown {
     } else if (Array.isArray(object)) {
       redacted = object.map((item) => redactValue(item, seen))
     } else if (object instanceof Map) {
-      redacted = Array.from(object.entries(), ([key, item]) => ({
-        key: typeof key === 'string' ? key : String(key),
-        value: redactValue(item, seen),
-      }))
+      redacted = Array.from(object.entries(), ([key, item]) => {
+        const keyStr = typeof key === 'string' ? key : String(key)
+        return {
+          key: keyStr,
+          value: isSensitiveKey(keyStr) ? REDACTED_VALUE : redactValue(item, seen),
+        }
+      })
     } else if (object instanceof Set) {
       redacted = Array.from(object.values(), (item) => redactValue(item, seen))
     } else {

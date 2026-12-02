@@ -81,6 +81,9 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
   const bBytes = textEncoder.encode(b)
 
   if (aBytes.byteLength !== bBytes.byteLength) return false
+  // `crypto.subtle.timingSafeEqual` throws on zero-length buffers, while two
+  // empty strings are trivially equal.
+  if (aBytes.byteLength === 0) return true
   return crypto.subtle.timingSafeEqual(aBytes, bBytes)
 }
 

@@ -94,7 +94,8 @@ export class AppError extends Error {
   readonly ext: AppErrorExt | undefined
 
   constructor(code: AppErrorCode, detail?: string, ext?: AppErrorExt) {
-    const safeDetail = detail ?? APP_ERROR_DETAILS[code]
+    const safeDetail =
+      detail && detail.length > 0 ? detail : APP_ERROR_DETAILS[code]
     super(safeDetail)
     this.name = 'AppError'
     this.code = code
