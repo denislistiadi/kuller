@@ -26,7 +26,12 @@ export default defineWorkersConfig(async () => {
           miniflare: {
             // Test-only binding: `applyD1Migrations(env.DB, env.TEST_MIGRATIONS)`
             // runs the real D1 schema inside `vitest-pool-workers`.
-            bindings: { TEST_MIGRATIONS: migrations },
+            bindings: {
+              TEST_MIGRATIONS: migrations,
+              // Deterministic 32-byte AES-256-GCM key so integration tests do
+              // not depend on the gitignored `.dev.vars` (CI/fresh clones).
+              OTP_ENC_KEY: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
+            },
           },
         },
       },
