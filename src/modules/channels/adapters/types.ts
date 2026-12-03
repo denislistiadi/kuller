@@ -328,7 +328,7 @@ function isBlockedIpv4(hostname: string): boolean {
   const octets = parseIpv4(hostname)
   if (octets === null) return false
 
-  const [a, b] = octets
+  const [a, b, c] = octets
 
   // 0.0.0.0/8 (this host), 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
   // 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16.
@@ -340,36 +340,88 @@ function isBlockedIpv4(hostname: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true
   if (a === 192 && b === 168) return true
 
+  // IANA special-purpose ranges that must never be provider destinations:
+  // 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15 (benchmark), 198.51.100.0/24,
+  // 203.0.113.0/24 (documentation), 224.0.0.0/4 (multicast) and
+  // 240.0.0.0/4 (reserved, includes 255.255.255.255).
+  if (a === 192 && b === 0 && c === 0) return true
+  if (a === 192 && b === 0 && c === 2) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a === 198 && b === 51 && c === 100) return true
+  if (a === 203 && b === 0 && c === 113) return true
+  if (a >= 224) return true
+
   return false
 }
 
+/** Parse the hex groups of an IPv6 literal; `null` when malformed. */
+function parseIpv6Groups(part: string): number[] | null {
+  if (part.length === 0) return []
+
+  const groups: number[] = []
+  for (const group of part.split(':')) {
+    if (!/^[0-9a-f]{1,4}$/i.test(group)) return null
+    groups.push(Number.parseInt(group, 16))
+  }
+
+  return groups
+}
+
+/**
+ * Parse an IPv6 literal (canonical compressed form) into its eight groups.
+ *
+ * `URL.hostname` already serializes IPv6 addresses canonically, so only hex
+ * groups and at most one `::` need to be handled here.
+ */
+function parseIpv6(bareHostname: string): number[] | null {
+  if (!bareHostname.includes(':')) return null
+
+  const halves = bareHostname.split('::')
+  if (halves.length > 2) return null
+
+  const left = parseIpv6Groups(halves[0] ?? '')
+  if (left === null) return null
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null
+  }
+
+  const right = parseIpv6Groups(halves[1] ?? '')
+  if (right === null) return null
+
+  const missing = 8 - left.length - right.length
+  if (missing < 1) return null
+
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
 function isBlockedIpv6(bareHostname: string): boolean {
-  // Not an IPv6 literal.
-  if (!bareHostname.includes(':')) return false
+  const groups = parseIpv6(bareHostname)
+  if (groups === null) return false
 
-  if (bareHostname === '::' || bareHostname === '::1') return true
-  if (
-    bareHostname === '0:0:0:0:0:0:0:0' ||
-    bareHostname === '0:0:0:0:0:0:0:1'
-  ) {
-    return true
-  }
+  const first = groups[0] ?? 0
+  const isZeroRange = (start: number, end: number): boolean =>
+    groups.slice(start, end).every((group) => group === 0)
 
-  // Unique-local (fc00::/7) and link-local (fe80::/10).
-  if (bareHostname.startsWith('fc') || bareHostname.startsWith('fd')) {
-    return true
-  }
-  if (
-    bareHostname.startsWith('fe8') ||
-    bareHostname.startsWith('fe9') ||
-    bareHostname.startsWith('fea') ||
-    bareHostname.startsWith('feb')
-  ) {
-    return true
-  }
+  // ::/96 (IPv4-compatible, including :: and ::1).
+  if (isZeroRange(0, 6)) return true
 
-  // IPv4-mapped addresses (WHATWG URL may render them as hex groups).
-  if (bareHostname.startsWith('::ffff:')) return true
+  // ::ffff:0:0/96 (IPv4-mapped, including ::ffff:127.0.0.1).
+  if (isZeroRange(0, 5) && groups[5] === 0xffff) return true
+
+  // 64:ff9b::/96 (NAT64 well-known prefix).
+  if (first === 0x0064 && groups[1] === 0xff9b && isZeroRange(2, 6)) return true
+
+  // 2002::/16 (6to4).
+  if (first === 0x2002) return true
+
+  // fc00::/7 (unique-local) and ff00::/8 (multicast).
+  if ((first & 0xfe00) === 0xfc00) return true
+  if ((first & 0xff00) === 0xff00) return true
+
+  // fe80::/10 (link-local) and fec0::/10 (deprecated site-local).
+  if ((first & 0xffc0) === 0xfe80) return true
+  if ((first & 0xffc0) === 0xfec0) return true
 
   return false
 }
@@ -383,8 +435,16 @@ function isBlockedHostname(hostname: string): boolean {
 
   if (bareHostname === 'localhost') return true
   if (bareHostname.endsWith('.localhost')) return true
+  if (bareHostname === 'home.arpa') return true
+  if (bareHostname.endsWith('.home.arpa')) return true
   if (bareHostname.endsWith('.local')) return true
   if (bareHostname.endsWith('.internal')) return true
+  if (bareHostname.endsWith('.lan')) return true
+  if (bareHostname.endsWith('.corp')) return true
+  if (bareHostname.endsWith('.localdomain')) return true
+  if (bareHostname.endsWith('.test')) return true
+  if (bareHostname.endsWith('.invalid')) return true
+  if (bareHostname.endsWith('.example')) return true
 
   // Single-label internal hostnames (for example `metadata`). Public IPv6
   // literals contain `:` and are evaluated by the rules above instead.
@@ -395,7 +455,11 @@ function isBlockedHostname(hostname: string): boolean {
 
 /**
  * Validate a provider endpoint: HTTPS only, no embedded credentials and no
- * private/link-local/loopback destinations (basic SSRF protection).
+ * private/reserved destinations.
+ *
+ * This is a static URL guard at the application layer: it inspects the
+ * literal hostname only and does NOT resolve DNS, so public hostnames that
+ * resolve to private addresses (DNS rebinding) are outside its scope.
  */
 export function parsePublicHttpsUrl(value: unknown): string | null {
   if (typeof value !== 'string') return null
