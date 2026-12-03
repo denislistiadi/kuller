@@ -186,6 +186,26 @@ function openStreamResponse(status: number, body: string): TrackedResponse {
   }
 }
 
+/** Like {@link openStreamResponse}, but closes so a bounded read can finish. */
+function closedStreamResponse(status: number, body: string): TrackedResponse {
+  let wasCanceled = false
+  const encoded = new TextEncoder().encode(body)
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoded)
+      controller.close()
+    },
+    cancel() {
+      wasCanceled = true
+    },
+  })
+
+  return {
+    response: new Response(stream, { status }),
+    canceled: () => wasCanceled,
+  }
+}
+
 function firstCall(harness: FetchHarness): FetchCall {
   const call = harness.calls[0]
   if (call === undefined) throw new Error('Expected fetchImpl to be called')
@@ -479,6 +499,28 @@ describe('FonnteAdapter (unit)', () => {
     expect(tracked.canceled()).toBe(true)
   })
 
+  it('accepts a body of exactly 65,536 bytes without cancelling the stream', async () => {
+    const prefix = '{"status":true,"id":"ok","padding":"'
+    const suffix = '"}'
+    const body = `${prefix}${'x'.repeat(65_536 - prefix.length - suffix.length)}${suffix}`
+    expect(body.length).toBe(65_536)
+
+    const tracked = closedStreamResponse(200, body)
+    const harness = createFetchHarness(() => tracked.response)
+    const adapter = new FonnteAdapter({
+      endpoint,
+      fetchImpl: harness.fetchImpl,
+    })
+
+    const result = await adapter.send(providerRequest())
+
+    expect(result).toMatchObject({
+      ok: true,
+      providerMessageId: 'ok',
+    })
+    expect(tracked.canceled()).toBe(false)
+  })
+
   it('classifies HTTP failures and cancels every non-ok response body', async () => {
     const cases: ReadonlyArray<{
       readonly status: number
@@ -532,6 +574,14 @@ describe('FonnteAdapter (unit)', () => {
     'https://[::ffff:127.0.0.1]/send',
     'https://user:password@example.com/send',
     'not-a-url',
+    // Residual ranges/suffixes from the SSRF review.
+    'https://192.0.0.192/send',
+    'https://198.18.0.1/send',
+    'https://224.0.0.1/send',
+    'https://[::127.0.0.1]/send',
+    'https://[64:ff9b::1]/send',
+    'https://[ff02::1]/send',
+    'https://service.home.arpa/send',
   ])('fails fast for a non-public HTTPS endpoint without leaking it: %s', (badEndpoint) => {
     const error = captureSyncError(() => {
       new FonnteAdapter({ endpoint: badEndpoint })
@@ -755,6 +805,14 @@ describe('EmailWebhookAdapter (unit)', () => {
     'https://[::1]/hook',
     'https://[fe80::1]/hook',
     'https://[::ffff:127.0.0.1]/hook',
+    // Residual ranges/suffixes from the SSRF review.
+    'https://192.0.0.192/hook',
+    'https://198.18.0.1/hook',
+    'https://224.0.0.1/hook',
+    'https://[::127.0.0.1]/hook',
+    'https://[64:ff9b::1]/hook',
+    'https://[ff02::1]/hook',
+    'https://service.home.arpa/hook',
   ])('rejects an SSRF webhook URL without calling fetch: %s', async (url) => {
     const harness = createFetchHarness(() =>
       jsonResponse({ id: 'should-never-happen' }),
@@ -1043,11 +1101,10 @@ describe('EmailWebhookAdapter (unit)', () => {
 })
 
 describe('createProviderAdapter registry (unit)', () => {
-  const noNetwork = createFetchHarness(() => {
-    throw new Error('Registry tests must not perform network I/O')
-  })
-
   it('resolves all four ProviderType values to an adapter', () => {
+    const noNetwork = createFetchHarness(() => {
+      throw new Error('Registry tests must not perform network I/O')
+    })
     const providerTypes: readonly ProviderType[] = [
       'mock_wa',
       'fonnte',
@@ -1075,6 +1132,9 @@ describe('createProviderAdapter registry (unit)', () => {
   })
 
   it('returns a structured non-retryable PROVIDER_NOT_IMPLEMENTED for waba', async () => {
+    const noNetwork = createFetchHarness(() => {
+      throw new Error('Registry tests must not perform network I/O')
+    })
     const adapter = createProviderAdapter('waba')
     const result = await adapter.send(providerRequest())
 
@@ -1094,12 +1154,6 @@ describe('createProviderAdapter registry (unit)', () => {
 const PRINCIPAL_A: Principal = {
   tenantId: 'ten_a',
   apiKeyId: 'key_a',
-  permissions: ['channel:write'],
-}
-
-const PRINCIPAL_B: Principal = {
-  tenantId: 'ten_b',
-  apiKeyId: 'key_b',
   permissions: ['channel:write'],
 }
 
@@ -1248,10 +1302,12 @@ class FakeChannelsRepo implements ChannelsRepo {
   }
 
   async listActiveRoutesOrdered(
-    _tenantId: string,
-    _purpose: ChannelPurpose,
+    tenantId: string,
+    purpose: ChannelPurpose,
   ): Promise<ActiveChannelRoute[]> {
-    return this.activeRoutes
+    return this.activeRoutes.filter(
+      (route) => route.tenantId === tenantId && route.purpose === purpose,
+    )
   }
 }
 
@@ -2864,12 +2920,10 @@ describe('Channels HTTP + D1', () => {
       expect(serialized).not.toContain('credentials_enc')
       expect(serialized).not.toContain('credentialsEnc')
 
-      if (fonnteCiphertext !== null) {
-        expect(serialized).not.toContain(fonnteCiphertext)
-      }
-      if (emailCiphertext !== null) {
-        expect(serialized).not.toContain(emailCiphertext)
-      }
+      expect(fonnteCiphertext).not.toBeNull()
+      expect(emailCiphertext).not.toBeNull()
+      expect(serialized).not.toContain(fonnteCiphertext)
+      expect(serialized).not.toContain(emailCiphertext)
     })
   })
 
