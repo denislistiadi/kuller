@@ -28,6 +28,7 @@ import type { FetchImplementation } from '../../shared/http'
 import type { LogFields, Logger, LogLevel } from '../../shared/log'
 import { createRouter } from '../../shared/router'
 import { D1IdentityRepo, IdentityService } from '../identity'
+import { D1LedgerRepo, LedgerService } from '../ledger'
 import { EmailWebhookAdapter } from './adapters/email-webhook.adapter'
 import { FonnteAdapter } from './adapters/fonnte.adapter'
 import { MockWaAdapter } from './adapters/mock-wa.adapter'
@@ -1768,6 +1769,7 @@ const servicesMiddleware = createMiddleware<AppEnv>(async (c, next) => {
       c.env.OTP_ENC_KEY,
       c.var.log,
     ),
+    ledger: new LedgerService(new D1LedgerRepo(db), c.var.log),
   })
   await next()
 })

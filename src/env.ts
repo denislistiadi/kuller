@@ -11,6 +11,7 @@
 
 import type { ChannelsService } from './modules/channels'
 import type { IdentityService } from './modules/identity'
+import type { LedgerService } from './modules/ledger'
 import type { Principal } from './shared/authz'
 import type { Logger } from './shared/log'
 
@@ -18,6 +19,7 @@ import type { Logger } from './shared/log'
 export interface Services {
   readonly identity: IdentityService
   readonly channels: ChannelsService
+  readonly ledger: LedgerService
 }
 
 /** Values guaranteed to be set on every request by global middleware. */

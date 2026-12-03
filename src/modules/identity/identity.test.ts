@@ -31,6 +31,7 @@ import {
 import type { LogFields, Logger, LogLevel } from '../../shared/log'
 import { createRouter } from '../../shared/router'
 import { ChannelsService, D1ChannelsRepo } from '../channels'
+import { D1LedgerRepo, LedgerService } from '../ledger'
 import {
   D1IdentityRepo,
   IdentityService,
@@ -484,6 +485,7 @@ const servicesMiddleware = createMiddleware<AppEnv>(async (c, next) => {
       c.env.OTP_ENC_KEY,
       c.var.log,
     ),
+    ledger: new LedgerService(new D1LedgerRepo(db), c.var.log),
   })
   await next()
 })
