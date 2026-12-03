@@ -9,6 +9,7 @@
  * while modules are added incrementally.
  */
 
+import type { ChannelsService } from './modules/channels'
 import type { IdentityService } from './modules/identity'
 import type { Principal } from './shared/authz'
 import type { Logger } from './shared/log'
@@ -16,6 +17,7 @@ import type { Logger } from './shared/log'
 /** Per-request service graph. Filled in incrementally, wired in T17. */
 export interface Services {
   readonly identity: IdentityService
+  readonly channels: ChannelsService
 }
 
 /** Values guaranteed to be set on every request by global middleware. */

@@ -30,6 +30,7 @@ import {
 } from '../../shared/errors'
 import type { LogFields, Logger, LogLevel } from '../../shared/log'
 import { createRouter } from '../../shared/router'
+import { ChannelsService, D1ChannelsRepo } from '../channels'
 import {
   D1IdentityRepo,
   IdentityService,
@@ -478,6 +479,11 @@ const servicesMiddleware = createMiddleware<AppEnv>(async (c, next) => {
   const db = drizzle(c.env.DB)
   c.set('svc', {
     identity: new IdentityService(new D1IdentityRepo(db), c.var.log),
+    channels: new ChannelsService(
+      new D1ChannelsRepo(db),
+      c.env.OTP_ENC_KEY,
+      c.var.log,
+    ),
   })
   await next()
 })
