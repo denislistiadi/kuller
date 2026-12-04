@@ -1,0 +1,2 @@
+ALTER TABLE `ledger_entries` ADD `idempotency_key` text;--> statement-breakpoint
+CREATE UNIQUE INDEX `ledger_entries_tenant_topup_idempotency_unique` ON `ledger_entries` (`tenant_id`,`idempotency_key`) WHERE "ledger_entries"."entry_type" = 'TOPUP' AND "ledger_entries"."idempotency_key" IS NOT NULL;

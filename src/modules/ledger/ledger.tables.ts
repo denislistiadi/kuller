@@ -12,6 +12,8 @@
  * - The unique index on `(tenant_id, message_id, entry_type)` makes duplicate
  *   `RESERVE` / `SETTLE` / `RELEASE` rows impossible, so a duplicated debit is
  *   rejected by the same atomic batch instead of being recorded twice.
+ * - The partial unique index on `(tenant_id, idempotency_key)` does the same
+ *   for replayed `TOPUP` requests.
  */
 
 import { sql } from 'drizzle-orm'
@@ -81,6 +83,12 @@ export const ledgerEntries = sqliteTable(
     amount: integer('amount').notNull(),
     /** Available balance immediately after the mutation. */
     balanceAfter: integer('balance_after').notNull(),
+    /**
+     * Client-supplied `Idempotency-Key` for `TOPUP` entries only. The partial
+     * unique index below makes a replayed top-up fail before any balance
+     * change is committed.
+     */
+    idempotencyKey: text('idempotency_key'),
     requestId: text('request_id').notNull(),
     createdAt: text('created_at').notNull(),
   },
@@ -103,6 +111,13 @@ export const ledgerEntries = sqliteTable(
     uniqueIndex('ledger_entries_tenant_message_terminal_unique')
       .on(table.tenantId, table.messageId)
       .where(sql`${table.entryType} IN ('SETTLE', 'RELEASE')`),
+    // One TOPUP per (tenant, Idempotency-Key). Other entry types leave
+    // `idempotency_key` NULL and are excluded from the index.
+    uniqueIndex('ledger_entries_tenant_topup_idempotency_unique')
+      .on(table.tenantId, table.idempotencyKey)
+      .where(
+        sql`${table.entryType} = 'TOPUP' AND ${table.idempotencyKey} IS NOT NULL`,
+      ),
     check('ledger_entries_amount_positive', sql`${table.amount} > 0`),
     check(
       'ledger_entries_balance_after_non_negative',
