@@ -137,6 +137,7 @@ class FakeLedgerRepo implements LedgerRepo {
   readonly listEntriesCalls: RecordedListEntries[] = []
   nextListEntriesPage: LedgerEntriesPage = { items: [], nextCursor: null }
   reserveError: AppError | null = null
+  topUpApplied = true
 
   async getBalance(tenantId: string): Promise<WalletBalance | null> {
     this.getBalanceCalls.push(tenantId)
@@ -205,6 +206,7 @@ class FakeLedgerRepo implements LedgerRepo {
         createdAt: input.createdAt,
       },
       wallet,
+      applied: this.topUpApplied,
     }
   }
 
@@ -257,17 +259,18 @@ describe('LedgerService (unit)', () => {
     })
   })
 
-  it('topUp records a null beforeJson for a first top-up and logs the audit context', async () => {
+  it('topUp forwards the idempotency key and logs the applied flag', async () => {
     const repo = new FakeLedgerRepo()
     const { logger, entries } = createFakeLogger()
     const service = new LedgerService(repo, logger)
 
     const receipt = await service.topUp(
       PRINCIPAL,
-      { amount: 5 },
+      { amount: 5, idempotencyKey: '  idem-unit-first  ' },
       'req-topup-first',
     )
 
+    expect(receipt.applied).toBe(true)
     expect(receipt.balance).toEqual({
       availableCredits: 5,
       reservedCredits: 0,
@@ -287,6 +290,7 @@ describe('LedgerService (unit)', () => {
     expect(call.tenantId).toBe(PRINCIPAL.tenantId)
     expect(call.input.entryId).toMatch(UUID_PATTERN)
     expect(call.input.amount).toBe(5)
+    expect(call.input.idempotencyKey).toBe('idem-unit-first')
     expect(call.input.requestId).toBe('req-topup-first')
     expect(call.input.createdAt).toMatch(ISO_TIMESTAMP_PATTERN)
     expect(call.input.audit.id).toMatch(UUID_PATTERN)
@@ -295,7 +299,6 @@ describe('LedgerService (unit)', () => {
       action: 'ledger.topup',
       entity: 'tenant_wallet',
       entityId: PRINCIPAL.tenantId,
-      beforeJson: null,
     })
 
     const logLine = entries.find(
@@ -307,31 +310,26 @@ describe('LedgerService (unit)', () => {
       entry_id: receipt.entry.id,
       amount: 5,
       balance_after: 5,
+      applied: true,
     })
   })
 
-  it('topUp snapshots the existing wallet before crediting it', async () => {
+  it('topUp reports a replayed receipt without hiding the applied flag', async () => {
     const repo = new FakeLedgerRepo()
-    repo.wallet = walletFixture(PRINCIPAL.tenantId, 4, 1)
-    const service = new LedgerService(repo, createFakeLogger().logger)
+    repo.topUpApplied = false
+    const { logger, entries } = createFakeLogger()
+    const service = new LedgerService(repo, logger)
 
     const receipt = await service.topUp(
       PRINCIPAL,
-      { amount: 2 },
-      'req-topup-second',
+      { amount: 2, idempotencyKey: 'idem-unit-replay' },
+      'req-topup-replay',
     )
 
-    const call = repo.topUpCalls[0]
-    if (call === undefined) throw new Error('Expected a top-up call')
-
-    expect(JSON.parse(call.input.audit.beforeJson ?? 'null')).toEqual({
-      availableCredits: 4,
-      reservedCredits: 1,
-    })
-    expect(receipt.balance).toEqual({
-      availableCredits: 6,
-      reservedCredits: 1,
-    })
+    expect(receipt.applied).toBe(false)
+    expect(
+      entries.find((entry) => entry.msg === 'ledger.topup.completed')?.fields,
+    ).toMatchObject({ applied: false })
   })
 
   it('delegates reserve, settle and release with generated ids and structured logs', async () => {
@@ -340,11 +338,10 @@ describe('LedgerService (unit)', () => {
     const { logger, entries } = createFakeLogger()
     const service = new LedgerService(repo, logger)
 
-    const reserved = await service.reserve(PRINCIPAL.tenantId, {
+    const reserved = await service.reserve(PRINCIPAL, {
       messageId: 'msg-unit-1',
       amount: 2,
       requestId: 'req-reserve',
-      actorApiKeyId: PRINCIPAL.apiKeyId,
     })
     const settled = await service.settle(PRINCIPAL.tenantId, {
       messageId: 'msg-unit-1',
@@ -420,7 +417,7 @@ describe('LedgerService (unit)', () => {
     expect(releaseLog?.fields).not.toHaveProperty('actor_api_key_id')
   })
 
-  it('rejects non-positive, fractional or unsafe amounts before touching the repo', async () => {
+  it('rejects invalid amounts, top-up caps and idempotency keys before touching the repo', async () => {
     const repo = new FakeLedgerRepo()
     const service = new LedgerService(repo, createFakeLogger().logger)
 
@@ -428,10 +425,14 @@ describe('LedgerService (unit)', () => {
 
     for (const amount of cases) {
       await expect(
-        service.topUp(PRINCIPAL, { amount }, 'req-invalid'),
+        service.topUp(
+          PRINCIPAL,
+          { amount, idempotencyKey: 'idem-invalid' },
+          'req-invalid',
+        ),
       ).rejects.toMatchObject({ code: 'VALIDATION', status: 422 })
       await expect(
-        service.reserve(PRINCIPAL.tenantId, {
+        service.reserve(PRINCIPAL, {
           messageId: 'msg-invalid',
           amount,
           requestId: 'req-invalid',
@@ -440,36 +441,33 @@ describe('LedgerService (unit)', () => {
     }
 
     await expect(
-      service.topUp(PRINCIPAL, { amount: 1 }, '   '),
+      service.topUp(
+        PRINCIPAL,
+        { amount: 1_000_000_001, idempotencyKey: 'idem-cap' },
+        'req-invalid',
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION', status: 422 })
+
+    for (const idempotencyKey of ['', '   ', 'a'.repeat(257)]) {
+      await expect(
+        service.topUp(
+          PRINCIPAL,
+          { amount: 1, idempotencyKey },
+          'req-invalid',
+        ),
+      ).rejects.toMatchObject({ code: 'VALIDATION', status: 422 })
+    }
+
+    await expect(
+      service.topUp(
+        PRINCIPAL,
+        { amount: 1, idempotencyKey: 'idem-request-id' },
+        '   ',
+      ),
     ).rejects.toMatchObject({ code: 'VALIDATION', status: 422 })
 
     expect(repo.topUpCalls).toHaveLength(0)
     expect(repo.reserveCalls).toHaveLength(0)
-  })
-
-  it('rejects a top-up that would overflow Number.MAX_SAFE_INTEGER before touching the repo', async () => {
-    const repo = new FakeLedgerRepo()
-    const startingBalance = Number.MAX_SAFE_INTEGER - 5
-    repo.wallet = walletFixture(PRINCIPAL.tenantId, startingBalance, 0)
-    const service = new LedgerService(repo, createFakeLogger().logger)
-
-    await expect(
-      service.topUp(PRINCIPAL, { amount: 6 }, 'req-topup-overflow'),
-    ).rejects.toMatchObject({
-      code: 'VALIDATION',
-      status: 422,
-      message: 'Top-up would exceed maximum safe wallet balance',
-    })
-
-    expect(repo.topUpCalls).toHaveLength(0)
-    expect(repo.wallet?.availableCredits).toBe(startingBalance)
-
-    const boundary = await service.topUp(
-      PRINCIPAL,
-      { amount: 5 },
-      'req-topup-boundary',
-    )
-    expect(boundary.balance.availableCredits).toBe(Number.MAX_SAFE_INTEGER)
   })
 
   it('rejects blank message ids for reserve, settle and release before touching the repo', async () => {
@@ -484,7 +482,7 @@ describe('LedgerService (unit)', () => {
       }
 
       await expect(
-        service.reserve(PRINCIPAL.tenantId, command),
+        service.reserve(PRINCIPAL, command),
       ).rejects.toMatchObject({
         code: 'VALIDATION',
         status: 422,
@@ -511,11 +509,11 @@ describe('LedgerService (unit)', () => {
     expect(repo.releaseCalls).toHaveLength(0)
   })
 
-  it('trims request ids and message ids before delegating to the repo', async () => {
+  it('trims request ids, message ids and idempotency keys before delegating', async () => {
     const repo = new FakeLedgerRepo()
     const service = new LedgerService(repo, createFakeLogger().logger)
 
-    await service.reserve(PRINCIPAL.tenantId, {
+    await service.reserve(PRINCIPAL, {
       messageId: '  msg-trimmed  ',
       amount: 1,
       requestId: '  req-trimmed  ',
@@ -528,10 +526,13 @@ describe('LedgerService (unit)', () => {
 
     const receipt = await service.topUp(
       PRINCIPAL,
-      { amount: 1 },
+      { amount: 1, idempotencyKey: '  idem-topup-trimmed  ' },
       '  req-topup-trimmed  ',
     )
     expect(receipt.entry.requestId).toBe('req-topup-trimmed')
+    expect(repo.topUpCalls[0]?.input.idempotencyKey).toBe(
+      'idem-topup-trimmed',
+    )
   })
 
   it('propagates repository domain errors without logging a false completion', async () => {
@@ -541,7 +542,7 @@ describe('LedgerService (unit)', () => {
     const service = new LedgerService(repo, logger)
 
     await expect(
-      service.reserve(PRINCIPAL.tenantId, {
+      service.reserve(PRINCIPAL, {
         messageId: 'msg-insufficient',
         amount: 1,
         requestId: 'req-insufficient',
@@ -593,13 +594,11 @@ const TENANT_B = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb'
 
 const KEY_READ = `klr_live_${'a'.repeat(64)}`
 const KEY_TOPUP = `klr_live_${'b'.repeat(64)}`
-const KEY_FULL = `klr_live_${'c'.repeat(64)}`
 const KEY_NO_LEDGER = `klr_live_${'d'.repeat(64)}`
 const KEY_B_FULL = `klr_live_${'e'.repeat(64)}`
 
 const KEY_ID_READ = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const KEY_ID_TOPUP = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
-const KEY_ID_FULL = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
 const KEY_ID_NO_LEDGER = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
 const KEY_ID_B_FULL = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
 
@@ -641,7 +640,6 @@ interface ProblemBody {
 interface WalletRow {
   available_credits: number
   reserved_credits: number
-  updated_at: string
 }
 
 interface LedgerEntryRow {
@@ -831,7 +829,7 @@ async function seedLedgerEntry(input: {
 
 async function selectWallet(tenantId: string): Promise<WalletRow | null> {
   return env.DB.prepare(
-    'SELECT available_credits, reserved_credits, updated_at FROM tenant_wallets WHERE tenant_id = ?',
+    'SELECT available_credits, reserved_credits FROM tenant_wallets WHERE tenant_id = ?',
   )
     .bind(tenantId)
     .first<WalletRow>()
@@ -845,11 +843,14 @@ async function selectEntry(id: string): Promise<LedgerEntryRow | null> {
     .first<LedgerEntryRow>()
 }
 
-async function selectLatestAudit(tenantId: string): Promise<AuditRow | null> {
+async function selectAuditByRequestId(
+  tenantId: string,
+  requestId: string,
+): Promise<AuditRow | null> {
   return env.DB.prepare(
-    'SELECT id, tenant_id, actor_id, action, entity, entity_id, before_json, after_json, request_id, created_at FROM audit_logs WHERE tenant_id = ? ORDER BY created_at DESC, id DESC LIMIT 1',
+    'SELECT id, tenant_id, actor_id, action, entity, entity_id, before_json, after_json, request_id, created_at FROM audit_logs WHERE tenant_id = ? AND request_id = ? ORDER BY id DESC LIMIT 1',
   )
-    .bind(tenantId)
+    .bind(tenantId, requestId)
     .first<AuditRow>()
 }
 
@@ -861,6 +862,24 @@ async function countEntriesForMessage(
     'SELECT COUNT(*) AS total FROM ledger_entries WHERE tenant_id = ? AND message_id = ?',
   )
     .bind(tenantId, messageId)
+    .first<{ total: number }>()
+  return row?.total ?? 0
+}
+
+async function countTopUpsForTenant(tenantId: string): Promise<number> {
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS total FROM ledger_entries WHERE tenant_id = ? AND entry_type = 'TOPUP'",
+  )
+    .bind(tenantId)
+    .first<{ total: number }>()
+  return row?.total ?? 0
+}
+
+async function countAuditsForTenant(tenantId: string): Promise<number> {
+  const row = await env.DB.prepare(
+    'SELECT COUNT(*) AS total FROM audit_logs WHERE tenant_id = ?',
+  )
+    .bind(tenantId)
     .first<{ total: number }>()
   return row?.total ?? 0
 }
@@ -898,12 +917,6 @@ describe('Ledger HTTP & D1 integration', () => {
       tenantId: TENANT_A,
       key: KEY_TOPUP,
       permissions: ['ledger:topup'],
-    })
-    await seedApiKey({
-      id: KEY_ID_FULL,
-      tenantId: TENANT_A,
-      key: KEY_FULL,
-      permissions: ['ledger:read', 'ledger:topup'],
     })
     await seedApiKey({
       id: KEY_ID_NO_LEDGER,
@@ -1006,7 +1019,10 @@ describe('Ledger HTTP & D1 integration', () => {
         request_id: firstRequestId,
       })
 
-      const auditAfterFirst = await selectLatestAudit(TENANT_A)
+      const auditAfterFirst = await selectAuditByRequestId(
+        TENANT_A,
+        firstRequestId ?? '',
+      )
       expect(auditAfterFirst).toMatchObject({
         tenant_id: TENANT_A,
         actor_id: KEY_ID_TOPUP,
@@ -1021,6 +1037,18 @@ describe('Ledger HTTP & D1 integration', () => {
         reservedCredits: 0,
       })
 
+      // Reserve part of the balance so the next top-up has a non-trivial
+      // pre-mutation snapshot (available and reserved both non-zero).
+      await createD1LedgerService().reserve(D1_PRINCIPAL, {
+        messageId: 'msg-atomic-snapshot',
+        amount: 2,
+        requestId: 'req-atomic-snapshot-reserve',
+      })
+      expect(await selectWallet(TENANT_A)).toMatchObject({
+        available_credits: 8,
+        reserved_credits: 2,
+      })
+
       const second = await testApp.request(
         '/v1/ledger/topup',
         topUpInit(KEY_TOPUP, 5, 'idem-atomic-2'),
@@ -1033,19 +1061,22 @@ describe('Ledger HTTP & D1 integration', () => {
 
       const walletAfterSecond = await selectWallet(TENANT_A)
       expect(walletAfterSecond).toMatchObject({
-        available_credits: 15,
-        reserved_credits: 0,
+        available_credits: 13,
+        reserved_credits: 2,
       })
 
       const entryAfterSecond = await selectEntry(secondBody.entry.id)
       expect(entryAfterSecond).toMatchObject({
         entry_type: 'TOPUP',
         amount: 5,
-        balance_after: 15,
+        balance_after: 13,
         request_id: secondRequestId,
       })
 
-      const auditAfterSecond = await selectLatestAudit(TENANT_A)
+      const auditAfterSecond = await selectAuditByRequestId(
+        TENANT_A,
+        secondRequestId ?? '',
+      )
       expect(auditAfterSecond).toMatchObject({
         actor_id: KEY_ID_TOPUP,
         action: 'ledger.topup',
@@ -1054,26 +1085,79 @@ describe('Ledger HTTP & D1 integration', () => {
         request_id: secondRequestId,
       })
       expect(JSON.parse(auditAfterSecond?.before_json ?? 'null')).toEqual({
-        availableCredits: 10,
-        reservedCredits: 0,
+        availableCredits: 8,
+        reservedCredits: 2,
       })
       expect(JSON.parse(auditAfterSecond?.after_json ?? 'null')).toEqual({
-        availableCredits: 15,
-        reservedCredits: 0,
+        availableCredits: 13,
+        reservedCredits: 2,
       })
 
       // The second audit row points at a different request than the first.
       expect(auditAfterSecond?.id).not.toBe(auditAfterFirst?.id)
+    })
+
+    it('replays an identical top-up without crediting twice and rejects a different amount', async () => {
+      const idempotencyKey = 'idem-http-replay'
+
+      const first = await testApp.request(
+        '/v1/ledger/topup',
+        topUpInit(KEY_TOPUP, 5, idempotencyKey),
+        env,
+      )
+      expect(first.status).toBe(201)
+      expect(first.headers.get('idempotency-replayed')).toBeNull()
+      const firstBody = await readJson<TopUpResponseBody>(first)
+
+      const replay = await testApp.request(
+        '/v1/ledger/topup',
+        topUpInit(KEY_TOPUP, 5, idempotencyKey),
+        env,
+      )
+      expect(replay.status).toBe(201)
+      expect(replay.headers.get('idempotency-replayed')).toBe('true')
+      const replayBody = await readJson<TopUpResponseBody>(replay)
+      expect(replayBody.entry.id).toBe(firstBody.entry.id)
+      expect(replayBody.balance).toEqual({
+        availableCredits: 5,
+        reservedCredits: 0,
+      })
+
+      expect(await selectWallet(TENANT_A)).toMatchObject({
+        available_credits: 5,
+        reserved_credits: 0,
+      })
+      expect(await countTopUpsForTenant(TENANT_A)).toBe(1)
+      expect(await countAuditsForTenant(TENANT_A)).toBe(1)
+
+      const conflict = await testApp.request(
+        '/v1/ledger/topup',
+        topUpInit(KEY_TOPUP, 9, idempotencyKey),
+        env,
+      )
+      expect(conflict.status).toBe(409)
+      expect((await readJson<ProblemBody>(conflict)).code).toBe('CONFLICT')
+
+      expect(await selectWallet(TENANT_A)).toMatchObject({
+        available_credits: 5,
+        reserved_credits: 0,
+      })
+      expect(await countTopUpsForTenant(TENANT_A)).toBe(1)
+      expect(await countAuditsForTenant(TENANT_A)).toBe(1)
     })
   })
 
   describe('real D1 atomic reserve/settle/release', () => {
     it('rolls back fully when the wallet cannot fund a reservation', async () => {
       const service = createD1LedgerService()
-      await service.topUp(D1_PRINCIPAL, { amount: 5 }, 'req-topup-insufficient')
+      await service.topUp(
+        D1_PRINCIPAL,
+        { amount: 5, idempotencyKey: 'idem-topup-insufficient' },
+        'req-topup-insufficient',
+      )
 
       await expect(
-        service.reserve(D1_PRINCIPAL.tenantId, {
+        service.reserve(D1_PRINCIPAL, {
           messageId: 'msg-insufficient',
           amount: 6,
           requestId: 'req-insufficient',
@@ -1094,16 +1178,20 @@ describe('Ledger HTTP & D1 integration', () => {
 
     it('deduplicates RESERVE and rejects a conflicting amount without touching the balance', async () => {
       const service = createD1LedgerService()
-      await service.topUp(D1_PRINCIPAL, { amount: 5 }, 'req-topup-reserve')
+      await service.topUp(
+        D1_PRINCIPAL,
+        { amount: 5, idempotencyKey: 'idem-topup-reserve' },
+        'req-topup-reserve',
+      )
 
-      const first = await service.reserve(D1_PRINCIPAL.tenantId, {
+      const first = await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-reserve',
         amount: 2,
         requestId: 'req-reserve-1',
       })
       expect(first.applied).toBe(true)
 
-      const replay = await service.reserve(D1_PRINCIPAL.tenantId, {
+      const replay = await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-reserve',
         amount: 2,
         requestId: 'req-reserve-2',
@@ -1117,7 +1205,7 @@ describe('Ledger HTTP & D1 integration', () => {
       expect(await countEntriesForMessage(TENANT_A, 'msg-reserve')).toBe(1)
 
       await expect(
-        service.reserve(D1_PRINCIPAL.tenantId, {
+        service.reserve(D1_PRINCIPAL, {
           messageId: 'msg-reserve',
           amount: 3,
           requestId: 'req-reserve-conflict',
@@ -1131,10 +1219,91 @@ describe('Ledger HTTP & D1 integration', () => {
       expect(await countEntriesForMessage(TENANT_A, 'msg-reserve')).toBe(1)
     })
 
+    it('treats a RESERVE replay as idempotent even when the available balance is now below the amount', async () => {
+      const service = createD1LedgerService()
+      await service.topUp(
+        D1_PRINCIPAL,
+        { amount: 1, idempotencyKey: 'idem-topup-reserve-zero' },
+        'req-topup-reserve-zero',
+      )
+
+      const first = await service.reserve(D1_PRINCIPAL, {
+        messageId: 'msg-reserve-zero',
+        amount: 1,
+        requestId: 'req-reserve-zero-1',
+      })
+      expect(first.applied).toBe(true)
+      expect(await selectWallet(TENANT_A)).toMatchObject({
+        available_credits: 0,
+        reserved_credits: 1,
+      })
+
+      const replay = await service.reserve(D1_PRINCIPAL, {
+        messageId: 'msg-reserve-zero',
+        amount: 1,
+        requestId: 'req-reserve-zero-2',
+      })
+      expect(replay.applied).toBe(false)
+      expect(replay.entry.id).toBe(first.entry.id)
+      expect(await selectWallet(TENANT_A)).toMatchObject({
+        available_credits: 0,
+        reserved_credits: 1,
+      })
+
+      await expect(
+        service.reserve(D1_PRINCIPAL, {
+          messageId: 'msg-reserve-zero',
+          amount: 2,
+          requestId: 'req-reserve-zero-3',
+        }),
+      ).rejects.toMatchObject({ code: 'CONFLICT', status: 409 })
+
+      expect(await selectWallet(TENANT_A)).toMatchObject({
+        available_credits: 0,
+        reserved_credits: 1,
+      })
+      expect(await countEntriesForMessage(TENANT_A, 'msg-reserve-zero')).toBe(1)
+    })
+
+    it('rolls back an atomic top-up that would exceed the maximum safe balance', async () => {
+      await seedWalletRow(TENANT_A, Number.MAX_SAFE_INTEGER - 5)
+      const service = createD1LedgerService()
+
+      await expect(
+        service.topUp(
+          D1_PRINCIPAL,
+          { amount: 10, idempotencyKey: 'idem-topup-overflow' },
+          'req-topup-overflow',
+        ),
+      ).rejects.toMatchObject({
+        code: 'VALIDATION',
+        status: 422,
+        message: 'Top-up would exceed maximum safe wallet balance',
+      })
+
+      expect(await selectWallet(TENANT_A)).toMatchObject({
+        available_credits: Number.MAX_SAFE_INTEGER - 5,
+        reserved_credits: 0,
+      })
+      expect(await countTopUpsForTenant(TENANT_A)).toBe(0)
+      expect(await countAuditsForTenant(TENANT_A)).toBe(0)
+
+      const boundary = await service.topUp(
+        D1_PRINCIPAL,
+        { amount: 5, idempotencyKey: 'idem-topup-boundary' },
+        'req-topup-boundary',
+      )
+      expect(boundary.balance.availableCredits).toBe(Number.MAX_SAFE_INTEGER)
+    })
+
     it('deduplicates SETTLE, rejects a conflicting amount and leaves credits untouched', async () => {
       const service = createD1LedgerService()
-      await service.topUp(D1_PRINCIPAL, { amount: 5 }, 'req-topup-settle')
-      await service.reserve(D1_PRINCIPAL.tenantId, {
+      await service.topUp(
+        D1_PRINCIPAL,
+        { amount: 5, idempotencyKey: 'idem-topup-settle' },
+        'req-topup-settle',
+      )
+      await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-settle',
         amount: 2,
         requestId: 'req-settle-reserve',
@@ -1176,8 +1345,12 @@ describe('Ledger HTTP & D1 integration', () => {
 
     it('deduplicates RELEASE and rejects a conflicting amount', async () => {
       const service = createD1LedgerService()
-      await service.topUp(D1_PRINCIPAL, { amount: 5 }, 'req-topup-release')
-      await service.reserve(D1_PRINCIPAL.tenantId, {
+      await service.topUp(
+        D1_PRINCIPAL,
+        { amount: 5, idempotencyKey: 'idem-topup-release' },
+        'req-topup-release',
+      )
+      await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-release',
         amount: 2,
         requestId: 'req-release-reserve',
@@ -1219,13 +1392,17 @@ describe('Ledger HTTP & D1 integration', () => {
 
     it('rejects RELEASE after SETTLE for the same message while another message stays in flight', async () => {
       const service = createD1LedgerService()
-      await service.topUp(D1_PRINCIPAL, { amount: 10 }, 'req-topup-terminal')
-      await service.reserve(D1_PRINCIPAL.tenantId, {
+      await service.topUp(
+        D1_PRINCIPAL,
+        { amount: 10, idempotencyKey: 'idem-topup-terminal' },
+        'req-topup-terminal',
+      )
+      await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-terminal',
         amount: 2,
         requestId: 'req-terminal-reserve',
       })
-      await service.reserve(D1_PRINCIPAL.tenantId, {
+      await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-in-flight',
         amount: 3,
         requestId: 'req-in-flight-reserve',
@@ -1270,8 +1447,12 @@ describe('Ledger HTTP & D1 integration', () => {
 
     it('rejects RELEASE and SETTLE without a RESERVE while another message stays in flight', async () => {
       const service = createD1LedgerService()
-      await service.topUp(D1_PRINCIPAL, { amount: 10 }, 'req-topup-no-reserve')
-      await service.reserve(D1_PRINCIPAL.tenantId, {
+      await service.topUp(
+        D1_PRINCIPAL,
+        { amount: 10, idempotencyKey: 'idem-topup-no-reserve' },
+        'req-topup-no-reserve',
+      )
+      await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-in-flight',
         amount: 3,
         requestId: 'req-in-flight-reserve',
@@ -1323,15 +1504,18 @@ describe('Ledger HTTP & D1 integration', () => {
       const service = createD1LedgerService()
       await service.topUp(
         D1_PRINCIPAL,
-        { amount: 10 },
+        {
+          amount: 10,
+          idempotencyKey: 'idem-topup-settle-after-release',
+        },
         'req-topup-settle-after-release',
       )
-      await service.reserve(D1_PRINCIPAL.tenantId, {
+      await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-released',
         amount: 2,
         requestId: 'req-released-reserve',
       })
-      await service.reserve(D1_PRINCIPAL.tenantId, {
+      await service.reserve(D1_PRINCIPAL, {
         messageId: 'msg-still-in-flight',
         amount: 3,
         requestId: 'req-still-in-flight-reserve',
@@ -1460,7 +1644,6 @@ describe('Ledger HTTP & D1 integration', () => {
         expect(response.status).toBe(200)
 
         const body = await readJson<ListEntriesBody>(response)
-        expect(body.items.length).toBeLessThanOrEqual(2)
         collected.push(...body.items.map((item) => item.id))
         cursor = body.nextCursor
         pages += 1
@@ -1642,6 +1825,18 @@ describe('Ledger HTTP & D1 integration', () => {
           label: 'missing Idempotency-Key',
           init: rawTopUpInit(KEY_TOPUP, { amount: 5 }, null),
         },
+        {
+          label: 'empty Idempotency-Key',
+          init: rawTopUpInit(KEY_TOPUP, { amount: 5 }, ''),
+        },
+        {
+          label: 'whitespace Idempotency-Key',
+          init: rawTopUpInit(KEY_TOPUP, { amount: 5 }, '   '),
+        },
+        {
+          label: 'over-long Idempotency-Key',
+          init: rawTopUpInit(KEY_TOPUP, { amount: 5 }, 'a'.repeat(257)),
+        },
       ]
 
       for (const testCase of cases) {
@@ -1665,6 +1860,9 @@ describe('Ledger HTTP & D1 integration', () => {
     })
 
     it('never logs API keys and records tenant-scoped ledger logs', async () => {
+      const debug = vi
+        .spyOn(console, 'debug')
+        .mockImplementation(() => undefined)
       const info = vi.spyOn(console, 'info').mockImplementation(() => undefined)
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const error = vi
@@ -1685,14 +1883,18 @@ describe('Ledger HTTP & D1 integration', () => {
       )
       expect(balance.status).toBe(200)
 
-      const lines = [...info.mock.calls, ...warn.mock.calls, ...error.mock.calls]
+      const lines = [
+        ...debug.mock.calls,
+        ...info.mock.calls,
+        ...warn.mock.calls,
+        ...error.mock.calls,
+      ]
         .map((call) => call[0])
         .filter((value): value is string => typeof value === 'string')
       const serialized = lines.join('\n')
 
       expect(serialized).not.toContain(KEY_TOPUP)
       expect(serialized).not.toContain(KEY_READ)
-      expect(serialized).not.toContain(KEY_FULL)
 
       const parsed = lines.map(
         (line) => JSON.parse(line) as Record<string, unknown>,

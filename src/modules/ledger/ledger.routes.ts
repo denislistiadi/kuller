@@ -136,9 +136,16 @@ export const ledgerRoutes = createRouter()
   .openapi(topUpRoute, async (c) => {
     const receipt = await c.var.svc.ledger.topUp(
       c.var.principal,
-      c.req.valid('json'),
+      {
+        ...c.req.valid('json'),
+        idempotencyKey: c.req.valid('header')['idempotency-key'],
+      },
       c.var.requestId,
     )
+
+    if (!receipt.applied) {
+      c.header('Idempotency-Replayed', 'true')
+    }
 
     return c.json(toTopUpResponseDto(receipt), 201)
   })

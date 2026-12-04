@@ -25,6 +25,9 @@ import type {
 
 const TOPUP_AUDIT_ACTION = 'ledger.topup'
 const TOPUP_AUDIT_ENTITY = 'tenant_wallet'
+/** Per-request top-up cap, well below the safe-integer ceiling. */
+const MAX_TOPUP_CREDITS = 1_000_000_000
+const MAX_IDEMPOTENCY_KEY_LENGTH = 256
 
 /** Public balance snapshot; the tenant id is already known from the principal. */
 export interface LedgerBalanceSnapshot {
@@ -37,19 +40,21 @@ export interface CreditMutationCommand {
   readonly messageId: string
   readonly amount: number
   readonly requestId: string
-  /** Verified API key id when the mutation originates from an HTTP request. */
-  readonly actorApiKeyId?: string
 }
 
 /** Command for a wallet top-up. */
 export interface TopUpCommand {
   readonly amount: number
+  /** Client-supplied `Idempotency-Key` from the HTTP request. */
+  readonly idempotencyKey: string
 }
 
 /** Successful top-up with the updated wallet snapshot. */
 export interface TopUpReceipt {
   readonly entry: LedgerEntryRecord
   readonly balance: LedgerBalanceSnapshot
+  /** `false` when this request replayed an earlier top-up. */
+  readonly applied: boolean
 }
 
 /** Cursor page request for `GET /v1/ledger/entries`. */
@@ -92,19 +97,36 @@ function toBalanceSnapshot(wallet: WalletBalance): LedgerBalanceSnapshot {
   }
 }
 
-/**
- * Serialize the pre-top-up wallet snapshot for `audit_logs.before_json`.
- * A tenant without a wallet has no balance to snapshot, so `null` is stored.
- */
-function toBeforeJson(wallet: WalletBalance | null): string | null {
-  if (wallet === null) return null
+function assertTopUpAmount(amount: number): number {
+  const positive = assertPositiveAmount(amount)
 
-  return (
-    JSON.stringify({
-      availableCredits: wallet.availableCredits,
-      reservedCredits: wallet.reservedCredits,
-    }) ?? null
-  )
+  if (positive > MAX_TOPUP_CREDITS) {
+    throw new AppError(
+      'VALIDATION',
+      `Top-up amount must not exceed ${MAX_TOPUP_CREDITS} credits`,
+    )
+  }
+
+  return positive
+}
+
+function assertIdempotencyKey(idempotencyKey: string): string {
+  if (typeof idempotencyKey !== 'string') {
+    throw new AppError('VALIDATION', 'Idempotency-Key is required')
+  }
+
+  const trimmed = idempotencyKey.trim()
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH
+  ) {
+    throw new AppError(
+      'VALIDATION',
+      `Idempotency-Key must be between 1 and ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`,
+    )
+  }
+
+  return trimmed
 }
 
 export class LedgerService {
@@ -134,31 +156,25 @@ export class LedgerService {
 
   /**
    * Atomically credit the wallet, append a `TOPUP` entry and write the audit
-   * row. The audit snapshot is captured before the mutation; the repository
-   * renders `after_json` from the wallet row inside the same batch.
+   * row. Both audit snapshots are rendered by SQLite inside the same batch, so
+   * concurrent mutations cannot make them stale. A replayed
+   * `(tenantId, idempotencyKey)` returns the original entry without crediting
+   * the wallet again.
    */
   async topUp(
     principal: Principal,
     input: TopUpCommand,
     requestId: string,
   ): Promise<TopUpReceipt> {
-    const amount = assertPositiveAmount(input.amount)
+    const amount = assertTopUpAmount(input.amount)
+    const idempotencyKey = assertIdempotencyKey(input.idempotencyKey)
     const correlationId = assertRequestId(requestId)
-    const before = await this.repo.getBalance(principal.tenantId)
-    const currentAvailable = before === null ? 0 : before.availableCredits
-
-    if (amount > Number.MAX_SAFE_INTEGER - currentAvailable) {
-      throw new AppError(
-        'VALIDATION',
-        'Top-up would exceed maximum safe wallet balance',
-      )
-    }
-
     const createdAt = new Date().toISOString()
 
     const topUpInput: TopUpInput = {
       entryId: crypto.randomUUID(),
       amount,
+      idempotencyKey,
       requestId: correlationId,
       createdAt,
       audit: {
@@ -167,7 +183,6 @@ export class LedgerService {
         action: TOPUP_AUDIT_ACTION,
         entity: TOPUP_AUDIT_ENTITY,
         entityId: principal.tenantId,
-        beforeJson: toBeforeJson(before),
       },
     }
 
@@ -182,11 +197,13 @@ export class LedgerService {
       entry_id: result.entry.id,
       amount: result.entry.amount,
       balance_after: result.entry.balanceAfter,
+      applied: result.applied,
     })
 
     return {
       entry: result.entry,
       balance: toBalanceSnapshot(result.wallet),
+      applied: result.applied,
     }
   }
 
@@ -197,12 +214,12 @@ export class LedgerService {
    * the amount; the failed D1 batch rolls back completely.
    */
   async reserve(
-    tenantId: string,
+    principal: Principal,
     input: CreditMutationCommand,
   ): Promise<LedgerMutationResult> {
     const amount = assertPositiveAmount(input.amount)
     const messageId = assertNonEmptyMessageId(input.messageId)
-    const result = await this.repo.reserveAtomic(tenantId, {
+    const result = await this.repo.reserveAtomic(principal.tenantId, {
       id: crypto.randomUUID(),
       messageId,
       amount,
@@ -210,7 +227,13 @@ export class LedgerService {
       createdAt: new Date().toISOString(),
     })
 
-    this.logMutation('ledger.reserve.completed', tenantId, input, result)
+    this.logMutation(
+      'ledger.reserve.completed',
+      principal.tenantId,
+      input,
+      result,
+      principal.apiKeyId,
+    )
 
     return result
   }
@@ -272,14 +295,16 @@ export class LedgerService {
     tenantId: string,
     input: CreditMutationCommand,
     result: LedgerMutationResult,
+    actorApiKeyId?: string,
   ): void {
-    const actorApiKeyId = input.actorApiKeyId?.trim()
+    const trimmedActorApiKeyId = actorApiKeyId?.trim()
 
     this.log.info(event, {
       tenant_id: tenantId,
-      ...(actorApiKeyId === undefined || actorApiKeyId.length === 0
+      ...(trimmedActorApiKeyId === undefined ||
+      trimmedActorApiKeyId.length === 0
         ? {}
-        : { actor_api_key_id: actorApiKeyId }),
+        : { actor_api_key_id: trimmedActorApiKeyId }),
       message_id: input.messageId.trim(),
       entry_id: result.entry.id,
       amount: result.entry.amount,

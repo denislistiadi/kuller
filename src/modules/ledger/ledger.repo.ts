@@ -90,7 +90,6 @@ export interface LedgerAuditInput {
   readonly action: string
   readonly entity: string
   readonly entityId: string
-  readonly beforeJson: string | null
 }
 
 export interface TopUpInput {
@@ -98,6 +97,8 @@ export interface TopUpInput {
   readonly entryId: string
   /** Always a positive safe integer. */
   readonly amount: number
+  /** Client-supplied idempotency key scoped to `(tenantId, TOPUP)`. */
+  readonly idempotencyKey: string
   readonly requestId: string
   readonly createdAt: string
   readonly audit: LedgerAuditInput
@@ -107,6 +108,11 @@ export interface TopUpInput {
 export interface TopUpResult {
   readonly entry: LedgerEntryRecord
   readonly wallet: WalletBalance
+  /**
+   * `false` when the same `(tenantId, idempotencyKey)` already produced a
+   * `TOPUP` entry with the same amount. The wallet was NOT credited again.
+   */
+  readonly applied: boolean
 }
 
 export interface ListEntriesInput {
@@ -162,6 +168,10 @@ export interface LedgerRepo {
   /**
    * Atomically credits `amount`, creates the wallet on first top-up, appends a
    * `TOPUP` entry and writes the audit row in the same batch.
+   *
+   * A repeated `(tenantId, idempotencyKey)` with the same amount returns the
+   * original entry as an idempotent replay (`applied: false`); a different
+   * amount throws `AppError('CONFLICT')`.
    */
   topUpAtomic(tenantId: string, input: TopUpInput): Promise<TopUpResult>
 
@@ -181,6 +191,8 @@ type LedgerEntryRow = typeof ledgerEntries.$inferSelect
 
 const MAX_PAGE_LIMIT = 50
 const MAX_ERROR_CHAIN_DEPTH = 6
+const MAX_SAFE_CREDITS = Number.MAX_SAFE_INTEGER
+const MAX_IDEMPOTENCY_KEY_LENGTH = 256
 
 /**
  * Validate a credit amount supplied by the application layer. Amounts are
@@ -205,6 +217,26 @@ function assertNonEmptyMessageId(messageId: string): string {
   }
 
   return messageId
+}
+
+/** Top-ups require a bounded, non-blank idempotency key. */
+function assertIdempotencyKey(idempotencyKey: string): string {
+  if (typeof idempotencyKey !== 'string') {
+    throw new AppError('VALIDATION', 'Idempotency-Key is required')
+  }
+
+  const trimmed = idempotencyKey.trim()
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH
+  ) {
+    throw new AppError(
+      'VALIDATION',
+      `Idempotency-Key must be between 1 and ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`,
+    )
+  }
+
+  return trimmed
 }
 
 /**
@@ -331,33 +363,27 @@ function collectErrorMessages(error: unknown): readonly string[] {
 
 /**
  * A reserve that would drive `available_credits` (or the entry's
- * `balance_after`) below zero is rejected by a CHECK constraint, which rolls
- * back the whole batch. A missing wallet leaves `balance_after` NULL and trips
- * NOT NULL / the wallet foreign key instead.
+ * `balance_after`) below zero is rejected by a named CHECK constraint, which
+ * rolls back the whole batch. Match the exact constraint names/columns so an
+ * unrelated integrity failure is never reported as `402`.
  */
 function isReserveInsufficientCreditConstraintError(error: unknown): boolean {
   for (const message of collectErrorMessages(error)) {
     const normalized = message.toLowerCase()
 
-    if (normalized.includes('check constraint failed')) {
-      if (
-        normalized.includes('tenant_wallets') ||
-        normalized.includes('available_credits') ||
-        normalized.includes('reserved_credits') ||
-        normalized.includes('balance_after')
-      ) {
-        return true
-      }
-    }
-
     if (
-      normalized.includes('not null constraint failed') &&
-      normalized.includes('balance_after')
+      normalized.includes('check constraint failed') &&
+      (normalized.includes('tenant_wallets_available_credits_non_negative') ||
+        normalized.includes('ledger_entries_balance_after_non_negative'))
     ) {
       return true
     }
 
-    if (normalized.includes('foreign key constraint failed')) {
+    if (
+      normalized.includes('not null constraint failed') &&
+      (normalized.includes('ledger_entries.balance_after') ||
+        normalized.includes('balance_after'))
+    ) {
       return true
     }
   }
@@ -367,8 +393,8 @@ function isReserveInsufficientCreditConstraintError(error: unknown): boolean {
 
 /**
  * `settle` / `release` failed because no matching `RESERVE` exists: the
- * `balance_after` subquery returned NULL (NOT NULL trip), the reserved balance
- * could not cover the amount (CHECK trip), or the wallet is missing (FK trip).
+ * `balance_after` subquery returned NULL (NOT NULL trip) or the reserved
+ * balance could not cover the amount (named CHECK trip).
  */
 function isMissingReservationConstraintError(error: unknown): boolean {
   for (const message of collectErrorMessages(error)) {
@@ -376,20 +402,59 @@ function isMissingReservationConstraintError(error: unknown): boolean {
 
     if (
       normalized.includes('check constraint failed') &&
-      (normalized.includes('reserved_credits') ||
-        normalized.includes('tenant_wallets_reserved_credits_non_negative'))
+      normalized.includes('tenant_wallets_reserved_credits_non_negative')
     ) {
       return true
     }
 
     if (
       normalized.includes('not null constraint failed') &&
-      normalized.includes('balance_after')
+      (normalized.includes('ledger_entries.balance_after') ||
+        normalized.includes('balance_after'))
     ) {
       return true
     }
+  }
 
-    if (normalized.includes('foreign key constraint failed')) {
+  return false
+}
+
+/** The wallet referenced by the mutation does not exist. */
+function isForeignKeyConstraintFailure(error: unknown): boolean {
+  for (const message of collectErrorMessages(error)) {
+    if (message.toLowerCase().includes('foreign key constraint failed')) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/** The top-up `balance_after` guard returned NULL (overflowed safe range). */
+function isTopUpBalanceOverflowError(error: unknown): boolean {
+  for (const message of collectErrorMessages(error)) {
+    const normalized = message.toLowerCase()
+    if (
+      normalized.includes('not null constraint failed') &&
+      (normalized.includes('ledger_entries.balance_after') ||
+        normalized.includes('balance_after'))
+    ) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/** The partial TOPUP idempotency unique index rejected the entry. */
+function isTopUpIdempotencyConflict(error: unknown): boolean {
+  for (const message of collectErrorMessages(error)) {
+    const normalized = message.toLowerCase()
+    if (
+      normalized.includes('unique constraint failed') &&
+      (normalized.includes('idempotency_key') ||
+        normalized.includes('ledger_entries_tenant_topup_idempotency_unique'))
+    ) {
       return true
     }
   }
@@ -724,6 +789,7 @@ export class D1LedgerRepo implements LedgerRepo {
     input: TopUpInput,
   ): Promise<TopUpResult> {
     const amount = assertPositiveCreditAmount(input.amount)
+    const idempotencyKey = assertIdempotencyKey(input.idempotencyKey)
 
     // Upsert first: a missing wallet is created with the top-up amount, while
     // an existing wallet is incremented in place. Then the append-only entry
@@ -753,7 +819,11 @@ export class D1LedgerRepo implements LedgerRepo {
         messageId: null,
         entryType: 'TOPUP',
         amount,
-        balanceAfter: currentAvailableCredits(tenantId),
+        // The CASE evaluates the post-upsert balance atomically. Returning
+        // NULL on an unsafe value trips NOT NULL and rolls back the whole
+        // batch, which closes the TOCTOU window of an in-memory pre-check.
+        balanceAfter: sql`case when ${currentAvailableCredits(tenantId)} <= ${MAX_SAFE_CREDITS} then ${currentAvailableCredits(tenantId)} else null end`,
+        idempotencyKey,
         requestId: input.requestId,
         createdAt: input.createdAt,
       })
@@ -766,7 +836,10 @@ export class D1LedgerRepo implements LedgerRepo {
       action: input.audit.action,
       entity: input.audit.entity,
       entityId: input.audit.entityId,
-      beforeJson: input.audit.beforeJson,
+      // Snapshot the wallet as it was immediately before this top-up, using
+      // the same SQLite transaction. The first top-up of a wallet has no
+      // meaningful "before" state and is stored as NULL.
+      beforeJson: sql`(select case when not exists (select 1 from ${ledgerEntries} where ${ledgerEntries.tenantId} = ${tenantId} and ${ledgerEntries.id} <> ${input.entryId}) and (${tenantWallets.availableCredits} - ${amount}) = 0 and ${tenantWallets.reservedCredits} = 0 then null else json_object('availableCredits', ${tenantWallets.availableCredits} - ${amount}, 'reservedCredits', ${tenantWallets.reservedCredits}) end from ${tenantWallets} where ${tenantWallets.tenantId} = ${tenantId})`,
       // Snapshot of the wallet after the upsert, rendered by SQLite itself.
       afterJson: sql`(select json_object('availableCredits', ${tenantWallets.availableCredits}, 'reservedCredits', ${tenantWallets.reservedCredits}) from ${tenantWallets} where ${tenantWallets.tenantId} = ${tenantId})`,
       requestId: input.requestId,
@@ -789,8 +862,20 @@ export class D1LedgerRepo implements LedgerRepo {
       return {
         entry: toLedgerEntryRecord(entryRow),
         wallet: toWalletBalance(walletRow),
+        applied: true,
       }
     } catch (error) {
+      if (isTopUpIdempotencyConflict(error)) {
+        return this.resolveTopUpReplay(tenantId, idempotencyKey, amount)
+      }
+
+      if (isTopUpBalanceOverflowError(error)) {
+        throw new AppError(
+          'VALIDATION',
+          'Top-up would exceed maximum safe wallet balance',
+        )
+      }
+
       if (isUniqueConstraintViolation(error)) {
         throw new AppError(
           'CONFLICT',
@@ -848,6 +933,66 @@ export class D1LedgerRepo implements LedgerRepo {
     }
   }
 
+  /** Look up the original TOPUP for an idempotency-key replay. */
+  private async findTopUpByIdempotencyKey(
+    tenantId: string,
+    idempotencyKey: string,
+  ): Promise<LedgerEntryRecord | null> {
+    const [row] = await this.db
+      .select()
+      .from(ledgerEntries)
+      .where(
+        and(
+          eq(ledgerEntries.tenantId, tenantId),
+          eq(ledgerEntries.entryType, 'TOPUP'),
+          eq(ledgerEntries.idempotencyKey, idempotencyKey),
+        ),
+      )
+      .limit(1)
+
+    return row === undefined ? null : toLedgerEntryRecord(row)
+  }
+
+  /**
+   * Resolve a partial-unique-index violation for `(tenantId, idempotencyKey)`.
+   * The failed batch rolled back, so the original entry is the only committed
+   * top-up for this key.
+   */
+  private async resolveTopUpReplay(
+    tenantId: string,
+    idempotencyKey: string,
+    amount: number,
+  ): Promise<TopUpResult> {
+    const existing = await this.findTopUpByIdempotencyKey(
+      tenantId,
+      idempotencyKey,
+    )
+
+    if (existing === null) {
+      throw new AppError(
+        'INTERNAL',
+        'Top-up idempotency conflict did not resolve to an entry',
+      )
+    }
+
+    if (existing.amount !== amount) {
+      throw new AppError(
+        'CONFLICT',
+        'Idempotency-Key was already used with a different top-up amount',
+      )
+    }
+
+    const wallet = await this.getBalance(tenantId)
+    if (wallet === null) {
+      throw new AppError(
+        'INTERNAL',
+        'Top-up idempotency replay did not find the tenant wallet',
+      )
+    }
+
+    return { entry: existing, wallet, applied: false }
+  }
+
   /** Look up the entry that caused a deduplicating unique violation. */
   private async findEntryByMessageAndType(
     tenantId: string,
@@ -870,42 +1015,6 @@ export class D1LedgerRepo implements LedgerRepo {
   }
 
   /**
-   * Resolve a unique-index violation against the entry that already exists.
-   *
-   * - Same entry type and amount: idempotent replay (`applied: false`).
-   * - Same entry type, different amount: conflicting mutation.
-   * - No entry of this type: a `SETTLE`/`RELEASE` terminal conflict (or a
-   *   primary-key collision) already finalized the message.
-   */
-  private async resolveExistingEntry(
-    tenantId: string,
-    entryType: LedgerEntryType,
-    input: LedgerMutationInput,
-  ): Promise<LedgerMutationResult> {
-    const existing = await this.findEntryByMessageAndType(
-      tenantId,
-      input.messageId,
-      entryType,
-    )
-
-    if (existing !== null) {
-      if (existing.amount === input.amount) {
-        return { entry: existing, applied: false }
-      }
-
-      throw new AppError(
-        'CONFLICT',
-        'Conflicting amount for existing ledger entry',
-      )
-    }
-
-    throw new AppError(
-      'CONFLICT',
-      'Message has already been finalized in the ledger',
-    )
-  }
-
-  /**
    * Translate a rolled-back debit batch into a domain error.
    *
    * The failed batch left no partial state: D1 executes `db.batch([...])` in a
@@ -919,28 +1028,19 @@ export class D1LedgerRepo implements LedgerRepo {
   ): Promise<LedgerMutationResult> {
     // A collision on the deterministic entry id is never a replay.
     if (isLedgerPrimaryKeyViolation(error)) {
-      throw new AppError(
-        'CONFLICT',
-        'Message has already been finalized in the ledger',
-      )
+      throw new AppError('CONFLICT', 'Ledger entry id already exists')
     }
 
-    // Deduplicating `(tenant_id, message_id, entry_type)` index or the
-    // terminal `SETTLE`/`RELEASE` index: inspect the stored entry.
-    if (isLedgerUniqueViolation(error)) {
-      return this.resolveExistingEntry(tenantId, entryType, input)
-    }
+    // SQLite evaluates CHECK constraints before unique indexes. A replayed
+    // RESERVE can therefore fail `balance_after >= 0` (or the reserved CHECK
+    // for a settle/release) before the deduplicating index is reached. Inspect
+    // the stored entry first so a replay is never misreported as 402.
+    const isConstraintFailure =
+      isLedgerUniqueViolation(error) ||
+      isReserveInsufficientCreditConstraintError(error) ||
+      isMissingReservationConstraintError(error)
 
-    if (entryType === 'RESERVE') {
-      // Available balance, non-negative `balance_after`, or a missing wallet:
-      // the reservation cannot be funded.
-      if (isReserveInsufficientCreditConstraintError(error)) {
-        throw new AppError('INSUFFICIENT_CREDITS')
-      }
-    } else if (isMissingReservationConstraintError(error)) {
-      // The guard returned NULL because no RESERVE matches this amount. A
-      // duplicate entry with a different amount trips NOT NULL before the
-      // unique index, so inspect it first to report the precise conflict.
+    if (isConstraintFailure) {
       const existing = await this.findEntryByMessageAndType(
         tenantId,
         input.messageId,
@@ -957,11 +1057,41 @@ export class D1LedgerRepo implements LedgerRepo {
           'Conflicting amount for existing ledger entry',
         )
       }
+    }
 
+    if (entryType === 'RESERVE') {
+      if (isReserveInsufficientCreditConstraintError(error)) {
+        throw new AppError('INSUFFICIENT_CREDITS')
+      }
+    } else if (isMissingReservationConstraintError(error)) {
       throw new AppError(
         'CONFLICT',
         'No matching credit reservation found for this message',
       )
+    } else if (isLedgerUniqueViolation(error)) {
+      throw new AppError(
+        'CONFLICT',
+        'Message has already been finalized in the ledger',
+      )
+    }
+
+    // A foreign-key failure is only a "missing wallet" signal when the wallet
+    // is actually absent. Any other integrity failure must surface as-is.
+    if (isForeignKeyConstraintFailure(error)) {
+      const wallet = await this.getBalance(tenantId)
+
+      if (wallet === null) {
+        if (entryType === 'RESERVE') {
+          throw new AppError('INSUFFICIENT_CREDITS')
+        }
+
+        throw new AppError(
+          'CONFLICT',
+          'No matching credit reservation found for this message',
+        )
+      }
+
+      throw error
     }
 
     if (isUniqueConstraintViolation(error)) {
