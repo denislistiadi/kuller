@@ -75,6 +75,7 @@ const sendOtpRoute = createRoute({
       'The Idempotency-Key header or request body failed validation, or no active OTP route exists',
     ),
     429: problemResponse('Rate limit exceeded'),
+    500: problemResponse('Unexpected internal error'),
   },
 })
 
@@ -117,6 +118,7 @@ const sendMessageRoute = createRoute({
       'The Idempotency-Key header or request body failed validation, or no active notification route exists',
     ),
     429: problemResponse('Rate limit exceeded'),
+    500: problemResponse('Unexpected internal error'),
   },
 })
 
@@ -146,6 +148,7 @@ const getMessageRoute = createRoute({
     404: problemResponse('The message does not exist for this tenant'),
     422: problemResponse('The message id failed validation'),
     429: problemResponse('Rate limit exceeded'),
+    500: problemResponse('Unexpected internal error'),
   },
 })
 
@@ -156,7 +159,7 @@ export const dispatchRoutes = createRouter()
       c.req.valid('header')['idempotency-key'],
       c.req.valid('json'),
       c.var.requestId,
-      c.req.header('traceparent'),
+      c.req.valid('header').traceparent,
     )
 
     if (result.replayed) {
@@ -171,7 +174,7 @@ export const dispatchRoutes = createRouter()
       c.req.valid('header')['idempotency-key'],
       c.req.valid('json'),
       c.var.requestId,
-      c.req.header('traceparent'),
+      c.req.valid('header').traceparent,
     )
 
     if (result.replayed) {
