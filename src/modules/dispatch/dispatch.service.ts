@@ -365,10 +365,7 @@ function buildReplayResult(
 
 export class DispatchService {
   private readonly repo: DispatchRepo
-  private readonly channels: Pick<
-    ChannelsService,
-    'listActiveRoutesWithCredentials'
-  >
+  private readonly channels: Pick<ChannelsService, 'hasActiveRoute'>
   private readonly ledger: Pick<LedgerService, 'reserve' | 'release'>
   private readonly queuePublisher: QueuePublisher
   private readonly encryptionKeyBase64: string
@@ -376,7 +373,7 @@ export class DispatchService {
 
   constructor(
     repo: DispatchRepo,
-    channels: Pick<ChannelsService, 'listActiveRoutesWithCredentials'>,
+    channels: Pick<ChannelsService, 'hasActiveRoute'>,
     ledger: Pick<LedgerService, 'reserve' | 'release'>,
     queuePublisher: QueuePublisher,
     encryptionKeyBase64: string,
@@ -506,13 +503,14 @@ export class DispatchService {
       return buildReplayResult(existing)
     }
 
-    // 2. A tenant without an active route must not be charged.
-    const routes = await this.channels.listActiveRoutesWithCredentials(
+    // 2. A tenant without an active route must not be charged. The light
+    // `hasActiveRoute` check never reads or decrypts sender credentials.
+    const hasActiveRoute = await this.channels.hasActiveRoute(
       principal.tenantId,
       purpose,
     )
 
-    if (routes.length === 0) {
+    if (!hasActiveRoute) {
       this.log.warn('dispatch.message.no_active_channel', {
         tenant_id: principal.tenantId,
         purpose,

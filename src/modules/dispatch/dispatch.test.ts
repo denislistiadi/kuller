@@ -30,11 +30,7 @@ import {
 } from '../../shared/errors'
 import type { LogFields, Logger, LogLevel } from '../../shared/log'
 import { createRouter } from '../../shared/router'
-import {
-  ChannelsService,
-  D1ChannelsRepo,
-  type ActiveRouteWithCredentials,
-} from '../channels'
+import { ChannelsService, D1ChannelsRepo } from '../channels'
 import { D1IdentityRepo, IdentityService } from '../identity'
 import {
   D1LedgerRepo,
@@ -53,6 +49,7 @@ import {
   type CreateMessageWithIdempotencyResult,
   type DeliveryAttemptRecord,
   type DispatchMessagePayload,
+  type DispatchPurpose,
   type DispatchRepo,
   type IdempotencyKeyRecord,
   type MessageRecord,
@@ -188,23 +185,6 @@ function storedAttempt(
     errorSummary: null,
     createdAt: ISO_NOW,
     ...overrides,
-  }
-}
-
-function activeRouteFixture(): ActiveRouteWithCredentials {
-  return {
-    routeId: 'route-unit-1',
-    tenantId: PRINCIPAL.tenantId,
-    purpose: 'otp',
-    priority: 1,
-    senderId: 'sender-unit-1',
-    senderName: 'Unit sender',
-    providerType: 'mock_wa',
-    senderIdentifier: '+628111111111',
-    baseDelayMs: 3000,
-    jitterMs: 4000,
-    dailyCap: 100,
-    credentials: { simulate: 'success' },
   }
 }
 
@@ -433,18 +413,18 @@ class FakeDispatchRepo implements DispatchRepo {
 }
 
 class FakeChannels {
-  routes: ActiveRouteWithCredentials[] = [activeRouteFixture()]
+  hasRoute = true
   readonly calls: Array<{
     tenantId: string
-    purpose: ActiveRouteWithCredentials['purpose']
+    purpose: DispatchPurpose
   }> = []
 
-  async listActiveRoutesWithCredentials(
+  async hasActiveRoute(
     tenantId: string,
-    purpose: ActiveRouteWithCredentials['purpose'],
-  ): Promise<ActiveRouteWithCredentials[]> {
+    purpose: DispatchPurpose,
+  ): Promise<boolean> {
     this.calls.push({ tenantId, purpose })
-    return this.routes
+    return this.hasRoute
   }
 }
 
@@ -1020,7 +1000,7 @@ describe('DispatchService failure handling (unit)', () => {
   it('rejects a send when the tenant has no active route', async () => {
     const harness = createHarness()
     const { channels, ledger, repo, queue, entries, service } = harness
-    channels.routes = []
+    channels.hasRoute = false
 
     await expect(
       service.sendOtp(
