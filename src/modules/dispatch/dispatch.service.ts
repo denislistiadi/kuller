@@ -33,10 +33,13 @@ import type { ChannelsService } from '../channels'
 import type { LedgerService } from '../ledger'
 import type {
   DeliveryAttemptRecord,
+  DispatchMessagePayload,
   DispatchPurpose,
   DispatchRepo,
   IdempotencyKeyRecord,
   MessageRecord,
+  RecordDeliveryAttemptInput,
+  TerminalMessageStatus,
 } from './dispatch.repo'
 import type {
   MessageAcceptedDto,
@@ -531,6 +534,70 @@ export class DispatchService {
     )
 
     return { message, attempts }
+  }
+
+  /**
+   * Queue-consumer ports. T15 (`src/queue.ts`) orchestrates through these
+   * methods instead of touching `D1DispatchRepo` (or Drizzle) directly.
+   */
+
+  /** Atomic `QUEUED -> PROCESSING` claim; `null` means another consumer won. */
+  async claimForProcessing(
+    tenantId: string,
+    messageId: string,
+  ): Promise<DispatchMessagePayload | null> {
+    return this.repo.claimMessageForProcessing(tenantId, messageId)
+  }
+
+  /** Queue-consumer lookup including the ciphertext columns. */
+  async getForDispatch(
+    tenantId: string,
+    messageId: string,
+  ): Promise<DispatchMessagePayload | null> {
+    return this.repo.findMessageForDispatch(tenantId, messageId)
+  }
+
+  /** Append one delivery attempt (idempotency is the caller's responsibility). */
+  async recordDeliveryAttempt(
+    tenantId: string,
+    input: RecordDeliveryAttemptInput,
+  ): Promise<DeliveryAttemptRecord> {
+    return this.repo.recordDeliveryAttempt(tenantId, input)
+  }
+
+  /** Terminal transition with ciphertext scrubbing for sensitive messages. */
+  async markTerminalAndScrubSensitive(
+    tenantId: string,
+    messageId: string,
+    status: TerminalMessageStatus,
+    providerMessageId?: string | null,
+    failureCode?: string | null,
+    activeSenderId?: string | null,
+  ): Promise<MessageRecord | null> {
+    return this.repo.markTerminalAndScrubSensitive(
+      tenantId,
+      messageId,
+      status,
+      providerMessageId ?? null,
+      failureCode ?? null,
+      undefined,
+      activeSenderId ?? null,
+    )
+  }
+
+  /** Records the sender currently handling the message (failover pointer). */
+  async updateActiveSender(
+    tenantId: string,
+    messageId: string,
+    activeSenderId: string,
+  ): Promise<MessageRecord | null> {
+    return this.repo.updateMessageStatus(
+      tenantId,
+      messageId,
+      'PROCESSING',
+      undefined,
+      activeSenderId,
+    )
   }
 
   private async dispatchMessage(
