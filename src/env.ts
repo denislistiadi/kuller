@@ -10,6 +10,7 @@
  */
 
 import type { ChannelsService } from './modules/channels'
+import type { DispatchService } from './modules/dispatch'
 import type { IdentityService } from './modules/identity'
 import type { LedgerService } from './modules/ledger'
 import type { Principal } from './shared/authz'
@@ -20,6 +21,7 @@ export interface Services {
   readonly identity: IdentityService
   readonly channels: ChannelsService
   readonly ledger: LedgerService
+  readonly dispatch: DispatchService
 }
 
 /** Values guaranteed to be set on every request by global middleware. */

@@ -31,6 +31,7 @@ import {
 import type { LogFields, Logger, LogLevel } from '../../shared/log'
 import { createRouter } from '../../shared/router'
 import { ChannelsService, D1ChannelsRepo } from '../channels'
+import { D1DispatchRepo, DispatchService, type QueuePublisher } from '../dispatch'
 import { D1LedgerRepo, LedgerService } from '../ledger'
 import {
   D1IdentityRepo,
@@ -475,17 +476,37 @@ interface ApiKeyRow {
 /**
  * Local composition root for the test app: the same `D1IdentityRepo` +
  * `IdentityService` graph production uses, built per request from `env.DB`.
+ *
+ * Other modules are constructed because `Services` is one explicit graph.
+ * Dispatch is never exercised here, so its queue port is a no-op.
  */
+const noopQueuePublisher: QueuePublisher = {
+  async enqueueOtp(): Promise<void> {},
+  async enqueueNotif(): Promise<void> {},
+}
+
 const servicesMiddleware = createMiddleware<AppEnv>(async (c, next) => {
   const db = drizzle(c.env.DB)
+  const identity = new IdentityService(new D1IdentityRepo(db), c.var.log)
+  const channels = new ChannelsService(
+    new D1ChannelsRepo(db),
+    c.env.OTP_ENC_KEY,
+    c.var.log,
+  )
+  const ledger = new LedgerService(new D1LedgerRepo(db), c.var.log)
+
   c.set('svc', {
-    identity: new IdentityService(new D1IdentityRepo(db), c.var.log),
-    channels: new ChannelsService(
-      new D1ChannelsRepo(db),
+    identity,
+    channels,
+    ledger,
+    dispatch: new DispatchService(
+      new D1DispatchRepo(db),
+      channels,
+      ledger,
+      noopQueuePublisher,
       c.env.OTP_ENC_KEY,
       c.var.log,
     ),
-    ledger: new LedgerService(new D1LedgerRepo(db), c.var.log),
   })
   await next()
 })

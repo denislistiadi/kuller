@@ -184,6 +184,16 @@ export interface DispatchRepo {
   ): Promise<IdempotencyKeyRecord | null>
 
   /**
+   * Removes one `(tenantId, Idempotency-Key)` row.
+   *
+   * Used only as part of the enqueue-failure compensation: the message was
+   * persisted together with its `202` replay envelope, but never reached a
+   * queue. Deleting the key lets the client retry instead of receiving a false
+   * `202` for a message that can never be delivered.
+   */
+  deleteIdempotencyKey(tenantId: string, key: string): Promise<void>
+
+  /**
    * Atomically replaces an expired key, then inserts the idempotency row and
    * the queued message in ONE `db.batch([...])`. A same-hash collision is
    * returned as `applied: false`; a different-hash collision throws
@@ -623,6 +633,27 @@ export class D1DispatchRepo implements DispatchRepo {
       .limit(1)
 
     return row === undefined ? null : toIdempotencyKeyRecord(row)
+  }
+
+  async deleteIdempotencyKey(
+    tenantId: string,
+    key: string,
+  ): Promise<void> {
+    const validatedTenantId = assertNonEmptyText(tenantId, 'Tenant id')
+    const validatedKey = assertBoundedText(
+      key,
+      'Idempotency-Key',
+      MAX_IDEMPOTENCY_KEY_LENGTH,
+    )
+
+    await this.db
+      .delete(idempotencyKeys)
+      .where(
+        and(
+          eq(idempotencyKeys.tenantId, validatedTenantId),
+          eq(idempotencyKeys.idemKey, validatedKey),
+        ),
+      )
   }
 
   async createMessageWithIdempotency(
