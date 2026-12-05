@@ -1311,6 +1311,15 @@ class FakeChannelsRepo implements ChannelsRepo {
       (route) => route.tenantId === tenantId && route.purpose === purpose,
     )
   }
+
+  async hasActiveRoute(
+    tenantId: string,
+    purpose: ChannelPurpose,
+  ): Promise<boolean> {
+    return this.activeRoutes.some(
+      (route) => route.tenantId === tenantId && route.purpose === purpose,
+    )
+  }
 }
 
 describe('ChannelsService (unit)', () => {
@@ -2748,6 +2757,82 @@ describe('Channels HTTP + D1', () => {
       ])
       expect(routes.every((route) => !('credentialsEnc' in route))).toBe(true)
       expect(routes.some((route) => route.tenantId === TENANT_B)).toBe(false)
+    })
+  })
+
+  describe('ChannelsService + D1 hasActiveRoute', () => {
+    function d1ChannelsService(): ChannelsService {
+      return new ChannelsService(
+        new D1ChannelsRepo(drizzle(env.DB)),
+        env.OTP_ENC_KEY,
+        createFakeLogger().logger,
+      )
+    }
+
+    it('returns true for an enabled route with an active sender', async () => {
+      await seedSender({
+        id: 'has-active-route-sender',
+        tenantId: TENANT_A,
+        // Never decrypted on this path: the column is intentionally opaque.
+        credentialsEnc: 'unused-has-active-route-ciphertext',
+        status: 'active',
+      })
+      await seedRoute({
+        id: 'has-active-route',
+        tenantId: TENANT_A,
+        purpose: 'otp',
+        priority: 1,
+        senderId: 'has-active-route-sender',
+      })
+
+      await expect(
+        d1ChannelsService().hasActiveRoute(TENANT_A, 'otp'),
+      ).resolves.toBe(true)
+    })
+
+    it('returns false for disabled routes, non-active senders and other tenants', async () => {
+      await seedSender({
+        id: 'has-active-route-active',
+        tenantId: TENANT_A,
+        credentialsEnc: 'unused-has-active-route-active',
+        status: 'active',
+      })
+      await seedSender({
+        id: 'has-active-route-cooling',
+        tenantId: TENANT_A,
+        credentialsEnc: 'unused-has-active-route-cooling',
+        status: 'cooling_down',
+      })
+      await seedRoute({
+        id: 'has-active-route-cooling-route',
+        tenantId: TENANT_A,
+        purpose: 'otp',
+        priority: 1,
+        senderId: 'has-active-route-cooling',
+      })
+      await seedRoute({
+        id: 'has-active-route-disabled-route',
+        tenantId: TENANT_A,
+        purpose: 'notification',
+        priority: 1,
+        senderId: 'has-active-route-active',
+        enabled: false,
+      })
+
+      const service = d1ChannelsService()
+
+      // Enabled route whose sender is cooling down.
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'otp'),
+      ).resolves.toBe(false)
+      // Disabled route whose sender is active.
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'notification'),
+      ).resolves.toBe(false)
+      // Another tenant can never see TENANT_A's routes.
+      await expect(
+        service.hasActiveRoute(TENANT_B, 'otp'),
+      ).resolves.toBe(false)
     })
   })
 

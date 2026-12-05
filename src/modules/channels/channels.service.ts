@@ -196,6 +196,19 @@ export class ChannelsService {
   }
 
   /**
+   * Cheap availability check for the synchronous send pre-check.
+   *
+   * Delegates to the repository's `SELECT 1`; credentials are never read or
+   * decrypted on this path.
+   */
+  async hasActiveRoute(
+    tenantId: string,
+    purpose: ChannelPurpose,
+  ): Promise<boolean> {
+    return this.repo.hasActiveRoute(tenantId, purpose)
+  }
+
+  /**
    * Decrypted failover routes for the dispatch queue consumer.
    *
    * Fails closed with `INTERNAL` when a ciphertext cannot be decrypted or its
