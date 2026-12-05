@@ -27,6 +27,7 @@ import {
 import type { FetchImplementation } from '../../shared/http'
 import type { LogFields, Logger, LogLevel } from '../../shared/log'
 import { createRouter } from '../../shared/router'
+import { D1DispatchRepo, DispatchService, type QueuePublisher } from '../dispatch'
 import { D1IdentityRepo, IdentityService } from '../identity'
 import { D1LedgerRepo, LedgerService } from '../ledger'
 import { EmailWebhookAdapter } from './adapters/email-webhook.adapter'
@@ -1760,16 +1761,33 @@ interface RouteRow {
   enabled: number
 }
 
+const noopQueuePublisher: QueuePublisher = {
+  async enqueueOtp(): Promise<void> {},
+  async enqueueNotif(): Promise<void> {},
+}
+
 const servicesMiddleware = createMiddleware<AppEnv>(async (c, next) => {
   const db = drizzle(c.env.DB)
+  const identity = new IdentityService(new D1IdentityRepo(db), c.var.log)
+  const channels = new ChannelsService(
+    new D1ChannelsRepo(db),
+    c.env.OTP_ENC_KEY,
+    c.var.log,
+  )
+  const ledger = new LedgerService(new D1LedgerRepo(db), c.var.log)
+
   c.set('svc', {
-    identity: new IdentityService(new D1IdentityRepo(db), c.var.log),
-    channels: new ChannelsService(
-      new D1ChannelsRepo(db),
+    identity,
+    channels,
+    ledger,
+    dispatch: new DispatchService(
+      new D1DispatchRepo(db),
+      channels,
+      ledger,
+      noopQueuePublisher,
       c.env.OTP_ENC_KEY,
       c.var.log,
     ),
-    ledger: new LedgerService(new D1LedgerRepo(db), c.var.log),
   })
   await next()
 })
