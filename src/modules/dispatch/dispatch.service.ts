@@ -55,10 +55,18 @@ const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
 const AAD_PREFIX = 'dispatch:message'
 const ACCEPTED_RESPONSE_STATUS = 202
 
-/** Queue job payload for both queues (PRD §5.1/T15). */
+/**
+ * Queue job payload for both queues (PRD §5.1/T15).
+ *
+ * Jobs carry ids and failover metadata only: no recipient, OTP code,
+ * plaintext or ciphertext ever enters a queue message.
+ */
 export interface DispatchQueueJob {
   readonly tenantId: string
   readonly messageId: string
+  readonly purpose: DispatchPurpose
+  /** Failover position: `0` on the initial HTTP enqueue, then +1 per retry. */
+  readonly routeIndex: number
   readonly requestId: string
   /** W3C trace context, forwarded only when the caller supplied one. */
   readonly traceparent?: string
@@ -151,6 +159,60 @@ export async function decryptDispatchMessage(
       'Message payload could not be decrypted',
     )
   }
+}
+
+/**
+ * Build the exact provider-bound text from a decrypted payload (T15).
+ *
+ * Stored payloads are trusted only after an explicit shape check: a corrupt
+ * envelope fails closed with `INTERNAL` instead of sending a partial message.
+ * The formatter is deterministic so retries produce byte-identical text.
+ */
+export function renderDispatchText(
+  purpose: DispatchPurpose,
+  decryptedPayloadJson: string,
+): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(decryptedPayloadJson)
+  } catch {
+    throw new AppError('INTERNAL', 'Message payload is not valid JSON')
+  }
+
+  if (!isRecord(parsed)) {
+    throw new AppError('INTERNAL', 'Message payload is invalid')
+  }
+
+  if (purpose === 'otp') {
+    const code = parsed['code']
+    const ttlSeconds = parsed['ttlSeconds']
+
+    if (
+      typeof code !== 'string' ||
+      code.trim().length === 0 ||
+      typeof ttlSeconds !== 'number' ||
+      !Number.isFinite(ttlSeconds) ||
+      ttlSeconds <= 0
+    ) {
+      throw new AppError('INTERNAL', 'OTP message payload is invalid')
+    }
+
+    const ttlMinutes = Math.max(1, Math.ceil(ttlSeconds / 60))
+
+    return `Kode OTP Anda adalah ${code}. Berlaku selama ${ttlMinutes} menit. Jangan bagikan kode ini kepada siapa pun.`
+  }
+
+  if (purpose === 'notification') {
+    const text = parsed['text']
+
+    if (typeof text !== 'string' || text.trim().length === 0) {
+      throw new AppError('INTERNAL', 'Notification message payload is invalid')
+    }
+
+    return text
+  }
+
+  throw new AppError('INTERNAL', 'Message purpose is not recognized')
 }
 
 /**
@@ -603,11 +665,15 @@ export class DispatchService {
           ? {
               tenantId: principal.tenantId,
               messageId,
+              purpose,
+              routeIndex: 0,
               requestId: correlationId,
             }
           : {
               tenantId: principal.tenantId,
               messageId,
+              purpose,
+              routeIndex: 0,
               requestId: correlationId,
               traceparent,
             }

@@ -45,6 +45,7 @@ import {
   dispatchPayloadAad,
   dispatchRecipientAad,
   dispatchRoutes,
+  renderDispatchText,
   type CreateMessageWithIdempotencyInput,
   type CreateMessageWithIdempotencyResult,
   type DeliveryAttemptRecord,
@@ -616,6 +617,8 @@ describe('DispatchService sends (unit)', () => {
     expect(job).toEqual({
       tenantId: PRINCIPAL.tenantId,
       messageId: result.body.id,
+      purpose: 'otp',
+      routeIndex: 0,
       requestId: 'req-otp-1',
       traceparent: TRACEPARENT,
     })
@@ -683,6 +686,8 @@ describe('DispatchService sends (unit)', () => {
     expect(queue.notifJobs[0]).toEqual({
       tenantId: PRINCIPAL.tenantId,
       messageId: result.body.id,
+      purpose: 'notification',
+      routeIndex: 0,
       requestId: 'req-notif-1',
     })
     expect(JSON.stringify(queue.notifJobs)).not.toContain(NOTIF_TO)
@@ -707,6 +712,8 @@ describe('DispatchService sends (unit)', () => {
     expect(job).toEqual({
       tenantId: PRINCIPAL.tenantId,
       messageId: result.body.id,
+      purpose: 'otp',
+      routeIndex: 0,
       requestId: 'req-bad-trace',
     })
     expect(job).not.toHaveProperty('traceparent')
@@ -1200,6 +1207,70 @@ describe('decryptDispatchMessage (unit)', () => {
       status: 500,
       message: 'Message payload could not be decrypted',
     })
+  })
+})
+
+describe('renderDispatchText (unit)', () => {
+  it('renders a deterministic Indonesian OTP message with TTL in minutes', () => {
+    expect(
+      renderDispatchText(
+        'otp',
+        JSON.stringify({ code: OTP_CODE, ttlSeconds: 300 }),
+      ),
+    ).toBe(
+      `Kode OTP Anda adalah ${OTP_CODE}. Berlaku selama 5 menit. Jangan bagikan kode ini kepada siapa pun.`,
+    )
+
+    // Ceil to a minimum of one minute: 61 seconds -> 2, 1 second -> 1.
+    expect(
+      renderDispatchText(
+        'otp',
+        JSON.stringify({ code: OTP_CODE, ttlSeconds: 61 }),
+      ),
+    ).toContain('Berlaku selama 2 menit.')
+    expect(
+      renderDispatchText(
+        'otp',
+        JSON.stringify({ code: OTP_CODE, ttlSeconds: 1 }),
+      ),
+    ).toContain('Berlaku selama 1 menit.')
+  })
+
+  it('returns the stored notification text unchanged', () => {
+    expect(
+      renderDispatchText(
+        'notification',
+        JSON.stringify({ text: NOTIF_TEXT }),
+      ),
+    ).toBe(NOTIF_TEXT)
+  })
+
+  it('fails closed with INTERNAL for malformed payloads', () => {
+    const malformed: ReadonlyArray<{
+      readonly purpose: 'otp' | 'notification'
+      readonly payload: string
+    }> = [
+      { purpose: 'otp', payload: '{' },
+      { purpose: 'otp', payload: 'null' },
+      { purpose: 'otp', payload: '[]' },
+      { purpose: 'otp', payload: '{}' },
+      { purpose: 'otp', payload: '{"code":"123456"}' },
+      { purpose: 'otp', payload: '{"code":123456,"ttlSeconds":300}' },
+      { purpose: 'notification', payload: '{}' },
+      { purpose: 'notification', payload: '{"text":42}' },
+    ]
+
+    for (const { purpose, payload } of malformed) {
+      let error: unknown
+      try {
+        renderDispatchText(purpose, payload)
+      } catch (thrown) {
+        error = thrown
+      }
+
+      expect(isAppError(error)).toBe(true)
+      expect(error).toMatchObject({ code: 'INTERNAL', status: 500 })
+    }
   })
 })
 
@@ -1796,6 +1867,8 @@ describe('Dispatch HTTP & D1 integration', () => {
       {
         tenantId: TENANT_A,
         messageId: body.id,
+        purpose: 'otp',
+        routeIndex: 0,
         requestId,
         traceparent: TRACEPARENT,
       },
@@ -1854,6 +1927,8 @@ describe('Dispatch HTTP & D1 integration', () => {
     expect(queueControl.notifJobs[0]).toMatchObject({
       tenantId: TENANT_A,
       messageId: body.id,
+      purpose: 'notification',
+      routeIndex: 0,
     })
     expect(JSON.stringify(queueControl.notifJobs)).not.toContain(NOTIF_TO)
     expect(JSON.stringify(queueControl.notifJobs)).not.toContain(NOTIF_TEXT)
