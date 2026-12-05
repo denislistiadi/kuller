@@ -1,0 +1,748 @@
+/**
+ * Dispatch business rules (PRD §5.1, T13).
+ *
+ * Plain TypeScript only: this file must not import `hono`, `@hono/*`,
+ * `drizzle-orm`, `node:*`, `Buffer` or `process.env`. Cross-module dependencies
+ * come exclusively from the public barrels `../channels` and `../ledger` and
+ * are injected through the constructor. No mutable state lives at module scope.
+ *
+ * Zero-leak invariants:
+ * - OTP codes, message bodies, raw recipients and ciphertext are never logged.
+ * - Sender credentials obtained from the channels service are never logged,
+ *   copied into a message row or placed on a queue job.
+ * - Queue jobs contain ids and correlation metadata only. The queue consumer
+ *   (T15) decrypts the stored ciphertext itself.
+ *
+ * Credit safety:
+ * - A reservation is released when a concurrent idempotency replay wins, when
+ *   the atomic message insert fails, or when enqueueing fails. An enqueue
+ *   failure also marks the message `FAILED` (scrubbing sensitive ciphertext)
+ *   and deletes the stored idempotency envelope so a retry is not told `202`
+ *   for a message that never reached a queue.
+ */
+
+import type { Principal } from '../../shared/authz'
+import {
+  decryptAesGcm,
+  encryptAesGcm,
+  sha256Hex,
+} from '../../shared/crypto'
+import { AppError } from '../../shared/errors'
+import { maskPhone, type Logger } from '../../shared/log'
+import type { ChannelsService } from '../channels'
+import type { LedgerService } from '../ledger'
+import type {
+  DeliveryAttemptRecord,
+  DispatchPurpose,
+  DispatchRepo,
+  IdempotencyKeyRecord,
+  MessageRecord,
+} from './dispatch.repo'
+import type {
+  MessageAcceptedDto,
+  SendMessageInput,
+  SendOtpInput,
+} from './dispatch.schemas'
+
+const INDONESIAN_WHATSAPP_NUMBER_PATTERN =
+  /^\+628[1-9][0-9]{7,11}$/
+const OTP_CODE_PATTERN = /^[0-9]{4,8}$/
+const MAX_IDEMPOTENCY_KEY_LENGTH = 256
+const MAX_MESSAGE_ID_LENGTH = 128
+const MAX_NOTIFICATION_TEXT_LENGTH = 4096
+const MESSAGE_COST_CREDITS = 1
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
+const AAD_PREFIX = 'dispatch:message'
+const ACCEPTED_RESPONSE_STATUS = 202
+
+/** Queue job payload for both queues (PRD §5.1/T15). */
+export interface DispatchQueueJob {
+  readonly tenantId: string
+  readonly messageId: string
+  readonly requestId: string
+  /** W3C trace context, forwarded only when the caller supplied one. */
+  readonly traceparent?: string
+}
+
+export type OtpQueueJob = DispatchQueueJob
+export type NotifQueueJob = DispatchQueueJob
+
+/**
+ * Producer port. Implemented with Cloudflare `Queue` in `src/container.ts`;
+ * services never see the raw binding.
+ */
+export interface QueuePublisher {
+  enqueueOtp(job: OtpQueueJob): Promise<void>
+  enqueueNotif(job: NotifQueueJob): Promise<void>
+}
+
+/** Result of an idempotent send, including the stored replay envelope. */
+export interface DispatchAcceptedResult {
+  /** Stored response status (`202` on creation and on a replay). */
+  readonly status: number
+  /** Stored response body; never contains ciphertext or OTP plaintext. */
+  readonly body: MessageAcceptedDto
+  /** `true` when an existing `(tenantId, Idempotency-Key)` row was replayed. */
+  readonly replayed: boolean
+}
+
+/** Tenant-owned message plus its safe delivery attempts. */
+export interface DispatchMessageDetail {
+  readonly message: MessageRecord
+  readonly attempts: readonly DeliveryAttemptRecord[]
+}
+
+/** AAD binding the recipient ciphertext to one tenant and one message. */
+export function dispatchRecipientAad(
+  tenantId: string,
+  messageId: string,
+): string {
+  return `${AAD_PREFIX}:${tenantId}:${messageId}:recipient`
+}
+
+/** AAD binding the payload ciphertext to one tenant and one message. */
+export function dispatchPayloadAad(
+  tenantId: string,
+  messageId: string,
+): string {
+  return `${AAD_PREFIX}:${tenantId}:${messageId}:payload`
+}
+
+export interface DecryptDispatchMessageInput {
+  readonly tenantId: string
+  readonly messageId: string
+  readonly recipientEnc: string
+  readonly payloadEnc: string
+  readonly encryptionKeyBase64: string
+}
+
+/** Plaintext envelope returned only inside the queue consumer's memory. */
+export interface DecryptedDispatchMessage {
+  readonly recipient: string
+  readonly payload: string
+}
+
+/**
+ * Decrypt a stored dispatch envelope for T15's queue consumer.
+ *
+ * The AAD convention is exported alongside this helper so the consumer cannot
+ * drift from the writer. Plaintext is returned to the caller only and is never
+ * logged here.
+ */
+export async function decryptDispatchMessage(
+  input: DecryptDispatchMessageInput,
+): Promise<DecryptedDispatchMessage> {
+  try {
+    const recipient = await decryptAesGcm(
+      input.recipientEnc,
+      input.encryptionKeyBase64,
+      dispatchRecipientAad(input.tenantId, input.messageId),
+    )
+    const payload = await decryptAesGcm(
+      input.payloadEnc,
+      input.encryptionKeyBase64,
+      dispatchPayloadAad(input.tenantId, input.messageId),
+    )
+
+    return { recipient, payload }
+  } catch {
+    throw new AppError(
+      'INTERNAL',
+      'Message payload could not be decrypted',
+    )
+  }
+}
+
+/**
+ * Mask a recipient for display. Phone numbers use the shared `maskPhone`
+ * helper; email addresses are masked defensively for future notification
+ * channels.
+ */
+export function maskRecipient(recipient: string): string {
+  const trimmed = recipient.trim()
+  const atIndex = trimmed.lastIndexOf('@')
+
+  if (atIndex > 0 && atIndex < trimmed.length - 1) {
+    const local = trimmed.slice(0, atIndex)
+    const domain = trimmed.slice(atIndex + 1)
+    const visibleLength = local.length > 2 ? 2 : 0
+    const visible = local.slice(0, visibleLength)
+    const hiddenLength = Math.max(1, local.length - visible.length)
+    return `${visible}${'*'.repeat(hiddenLength)}@${domain}`
+  }
+
+  return maskPhone(trimmed)
+}
+
+function assertIdempotencyKey(idempotencyKey: string): string {
+  if (typeof idempotencyKey !== 'string') {
+    throw new AppError('VALIDATION', 'Idempotency-Key is required')
+  }
+
+  const trimmed = idempotencyKey.trim()
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_IDEMPOTENCY_KEY_LENGTH
+  ) {
+    throw new AppError(
+      'VALIDATION',
+      `Idempotency-Key must be between 1 and ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`,
+    )
+  }
+
+  return trimmed
+}
+
+function assertRequestId(requestId: string): string {
+  if (typeof requestId !== 'string' || requestId.trim().length === 0) {
+    throw new AppError('VALIDATION', 'Request id is required')
+  }
+
+  return requestId.trim()
+}
+
+function assertIndonesianWhatsAppNumber(value: string): string {
+  const trimmed = value.trim()
+  if (!INDONESIAN_WHATSAPP_NUMBER_PATTERN.test(trimmed)) {
+    throw new AppError(
+      'VALIDATION',
+      'Recipient must be an Indonesian WhatsApp number in +628… E.164 format',
+    )
+  }
+
+  return trimmed
+}
+
+function assertOtpCode(value: string): string {
+  const trimmed = value.trim()
+  if (!OTP_CODE_PATTERN.test(trimmed)) {
+    throw new AppError('VALIDATION', 'OTP code must contain 4–8 digits')
+  }
+
+  return trimmed
+}
+
+function assertOtpTtlSeconds(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value > 300) {
+    throw new AppError('VALIDATION', 'ttlSeconds must be between 1 and 300')
+  }
+
+  return value
+}
+
+function resolveNotificationText(input: SendMessageInput): string {
+  const text = input.text === undefined ? undefined : input.text.trim()
+  const message =
+    input.message === undefined ? undefined : input.message.trim()
+
+  if (text === undefined && message === undefined) {
+    throw new AppError('VALIDATION', 'A notification text is required')
+  }
+
+  if (
+    text !== undefined &&
+    message !== undefined &&
+    text !== message
+  ) {
+    throw new AppError(
+      'VALIDATION',
+      'text and message must match when both are provided',
+    )
+  }
+
+  const resolved = text ?? message
+  if (
+    resolved === undefined ||
+    resolved.length === 0 ||
+    resolved.length > MAX_NOTIFICATION_TEXT_LENGTH
+  ) {
+    throw new AppError(
+      'VALIDATION',
+      `Notification text must be between 1 and ${MAX_NOTIFICATION_TEXT_LENGTH} characters`,
+    )
+  }
+
+  return resolved
+}
+
+function assertMessageId(messageId: string): string {
+  if (
+    typeof messageId !== 'string' ||
+    messageId.trim().length === 0 ||
+    messageId.trim().length > MAX_MESSAGE_ID_LENGTH
+  ) {
+    throw new AppError('VALIDATION', 'Message id is required')
+  }
+
+  return messageId.trim()
+}
+
+/** W3C Trace Context `traceparent` (version-traceid-parentid-flags). */
+const W3C_TRACEPARENT_PATTERN =
+  /^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/i
+
+function normalizeTraceparent(
+  traceparent: string | undefined,
+): string | undefined {
+  if (traceparent === undefined) return undefined
+
+  const trimmed = traceparent.trim()
+  if (!W3C_TRACEPARENT_PATTERN.test(trimmed)) return undefined
+
+  return trimmed
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Parse the stored replay envelope. A corrupt row fails closed: returning a
+ * partially trusted body could leak data or produce a malformed `202`.
+ */
+function parseStoredAcceptedResponse(raw: string): MessageAcceptedDto {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new AppError(
+      'INTERNAL',
+      'Stored idempotent response is not valid JSON',
+    )
+  }
+
+  if (!isRecord(parsed)) {
+    throw new AppError('INTERNAL', 'Stored idempotent response is invalid')
+  }
+
+  const id = parsed['id']
+  const status = parsed['status']
+  const recipientMasked = parsed['recipientMasked']
+  const createdAt = parsed['createdAt']
+
+  if (
+    typeof id !== 'string' ||
+    id.trim().length === 0 ||
+    status !== 'QUEUED' ||
+    typeof recipientMasked !== 'string' ||
+    recipientMasked.length === 0 ||
+    typeof createdAt !== 'string' ||
+    createdAt.length === 0
+  ) {
+    throw new AppError('INTERNAL', 'Stored idempotent response is invalid')
+  }
+
+  return {
+    id,
+    status: 'QUEUED',
+    recipientMasked,
+    createdAt,
+  }
+}
+
+/**
+ * Build a replay result from a stored idempotency envelope.
+ *
+ * A row whose status is not the accepted `202` fails closed: replaying it as
+ * success would misrepresent what the original request produced.
+ */
+function buildReplayResult(
+  record: IdempotencyKeyRecord,
+): DispatchAcceptedResult {
+  if (record.responseStatus !== ACCEPTED_RESPONSE_STATUS) {
+    throw new AppError(
+      'INTERNAL',
+      'Stored idempotent response status is invalid',
+    )
+  }
+
+  return {
+    status: ACCEPTED_RESPONSE_STATUS,
+    body: parseStoredAcceptedResponse(record.responseBodyJson),
+    replayed: true,
+  }
+}
+
+export class DispatchService {
+  private readonly repo: DispatchRepo
+  private readonly channels: Pick<
+    ChannelsService,
+    'listActiveRoutesWithCredentials'
+  >
+  private readonly ledger: Pick<LedgerService, 'reserve' | 'release'>
+  private readonly queuePublisher: QueuePublisher
+  private readonly encryptionKeyBase64: string
+  private readonly log: Logger
+
+  constructor(
+    repo: DispatchRepo,
+    channels: Pick<ChannelsService, 'listActiveRoutesWithCredentials'>,
+    ledger: Pick<LedgerService, 'reserve' | 'release'>,
+    queuePublisher: QueuePublisher,
+    encryptionKeyBase64: string,
+    log: Logger,
+  ) {
+    this.repo = repo
+    this.channels = channels
+    this.ledger = ledger
+    this.queuePublisher = queuePublisher
+    this.encryptionKeyBase64 = encryptionKeyBase64
+    this.log = log
+  }
+
+  /** `POST /v1/otp/send` (PRD §5.1). */
+  async sendOtp(
+    principal: Principal,
+    idempotencyKey: string,
+    input: SendOtpInput,
+    requestId: string,
+    traceparent?: string,
+  ): Promise<DispatchAcceptedResult> {
+    const recipient = assertIndonesianWhatsAppNumber(input.to)
+    const code = assertOtpCode(input.code)
+    const ttlSeconds = assertOtpTtlSeconds(input.ttlSeconds)
+    const canonicalRequest = JSON.stringify({
+      endpoint: '/v1/otp/send',
+      purpose: 'otp',
+      to: recipient,
+      code,
+      ttlSeconds,
+    })
+    const payload = JSON.stringify({ code, ttlSeconds })
+    const requestHash = await sha256Hex(canonicalRequest)
+
+    return this.dispatchMessage(
+      principal,
+      idempotencyKey,
+      'otp',
+      recipient,
+      requestHash,
+      payload,
+      requestId,
+      normalizeTraceparent(traceparent),
+    )
+  }
+
+  /** `POST /v1/messages/send`. */
+  async sendMessage(
+    principal: Principal,
+    idempotencyKey: string,
+    input: SendMessageInput,
+    requestId: string,
+    traceparent?: string,
+  ): Promise<DispatchAcceptedResult> {
+    const recipient = assertIndonesianWhatsAppNumber(input.to)
+    const text = resolveNotificationText(input)
+    const canonicalRequest = JSON.stringify({
+      endpoint: '/v1/messages/send',
+      purpose: 'notification',
+      to: recipient,
+      text,
+    })
+    const payload = JSON.stringify({ text })
+    const requestHash = await sha256Hex(canonicalRequest)
+
+    return this.dispatchMessage(
+      principal,
+      idempotencyKey,
+      'notification',
+      recipient,
+      requestHash,
+      payload,
+      requestId,
+      normalizeTraceparent(traceparent),
+    )
+  }
+
+  /** Tenant-scoped `GET /v1/messages/:id`, including safe delivery attempts. */
+  async getMessage(
+    principal: Principal,
+    messageId: string,
+  ): Promise<DispatchMessageDetail> {
+    const id = assertMessageId(messageId)
+    const message = await this.repo.findMessageById(principal.tenantId, id)
+
+    if (message === null) {
+      throw new AppError('NOT_FOUND')
+    }
+
+    const attempts = await this.repo.listDeliveryAttempts(
+      principal.tenantId,
+      id,
+    )
+
+    return { message, attempts }
+  }
+
+  private async dispatchMessage(
+    principal: Principal,
+    idempotencyKey: string,
+    purpose: DispatchPurpose,
+    recipient: string,
+    requestHash: string,
+    payload: string,
+    requestId: string,
+    traceparent: string | undefined,
+  ): Promise<DispatchAcceptedResult> {
+    const key = assertIdempotencyKey(idempotencyKey)
+    const correlationId = assertRequestId(requestId)
+    const nowMs = Date.now()
+
+    // 1. Replay/conflict check happens before any billable work.
+    const existing = await this.repo.findIdempotencyKey(
+      principal.tenantId,
+      key,
+      nowMs,
+    )
+
+    if (existing !== null) {
+      if (existing.requestHash !== requestHash) {
+        throw new AppError(
+          'CONFLICT',
+          'Idempotency-Key was already used with a different request payload',
+        )
+      }
+
+      return buildReplayResult(existing)
+    }
+
+    // 2. A tenant without an active route must not be charged.
+    const routes = await this.channels.listActiveRoutesWithCredentials(
+      principal.tenantId,
+      purpose,
+    )
+
+    if (routes.length === 0) {
+      this.log.warn('dispatch.message.no_active_channel', {
+        tenant_id: principal.tenantId,
+        purpose,
+      })
+      throw new AppError('NO_ACTIVE_CHANNEL')
+    }
+
+    // 3. Reserve before persisting the message. `reserve` is atomic.
+    const messageId = crypto.randomUUID()
+    const costCredits = MESSAGE_COST_CREDITS
+    await this.ledger.reserve(principal, {
+      messageId,
+      amount: costCredits,
+      requestId: correlationId,
+    })
+
+    const createdAt = new Date(nowMs).toISOString()
+    const recipientMasked = maskRecipient(recipient)
+    const accepted: MessageAcceptedDto = {
+      id: messageId,
+      status: 'QUEUED',
+      recipientMasked,
+      createdAt,
+    }
+
+    let messageStored = false
+
+    try {
+      // 4. Encrypt with explicit per-field AAD and persist atomically.
+      const recipientHash = await sha256Hex(recipient)
+      const recipientEnc = await encryptAesGcm(
+        recipient,
+        this.encryptionKeyBase64,
+        dispatchRecipientAad(principal.tenantId, messageId),
+      )
+      const payloadEnc = await encryptAesGcm(
+        payload,
+        this.encryptionKeyBase64,
+        dispatchPayloadAad(principal.tenantId, messageId),
+      )
+
+      const result = await this.repo.createMessageWithIdempotency(
+        principal.tenantId,
+        {
+          message: {
+            id: messageId,
+            purpose,
+            recipientHash,
+            recipientMasked,
+            recipientEnc,
+            payloadEnc,
+            // PRD §4.2/§3.4: OTP is always sensitive; notifications are not.
+            isSensitive: purpose === 'otp',
+            activeSenderId: null,
+            costCredits,
+            createdAt,
+            updatedAt: createdAt,
+          },
+          idempotency: {
+            key,
+            requestHash,
+            responseStatus: ACCEPTED_RESPONSE_STATUS,
+            responseBodyJson: JSON.stringify(accepted),
+            expiresAtMs: nowMs + IDEMPOTENCY_TTL_MS,
+            createdAt,
+          },
+        },
+        nowMs,
+      )
+
+      if (!result.applied) {
+        // Another request won the race. The message was never inserted under
+        // this reservation, so the freshly reserved credits must go back.
+        await this.releaseReservation(
+          principal.tenantId,
+          messageId,
+          costCredits,
+          correlationId,
+          'idempotency_race',
+        )
+
+        return buildReplayResult(result.idempotency)
+      }
+
+      messageStored = true
+
+      // 5. Enqueue only ids: the queue consumer decrypts the stored payload.
+      const job: DispatchQueueJob =
+        traceparent === undefined
+          ? {
+              tenantId: principal.tenantId,
+              messageId,
+              requestId: correlationId,
+            }
+          : {
+              tenantId: principal.tenantId,
+              messageId,
+              requestId: correlationId,
+              traceparent,
+            }
+
+      try {
+        if (purpose === 'otp') {
+          await this.queuePublisher.enqueueOtp(job)
+        } else {
+          await this.queuePublisher.enqueueNotif(job)
+        }
+      } catch {
+        await this.rollbackEnqueueFailure(
+          principal.tenantId,
+          messageId,
+          costCredits,
+          correlationId,
+          key,
+        )
+        this.log.error('dispatch.message.enqueue_failed', {
+          tenant_id: principal.tenantId,
+          message_id: messageId,
+          purpose,
+          error_code: 'ENQUEUE_FAILED',
+        })
+        throw new AppError('INTERNAL', 'Message could not be queued')
+      }
+
+      this.log.info('dispatch.message.queued', {
+        tenant_id: principal.tenantId,
+        message_id: messageId,
+        purpose,
+        cost_credits: costCredits,
+      })
+
+      return {
+        status: ACCEPTED_RESPONSE_STATUS,
+        body: {
+          id: result.message.id,
+          status: result.message.status,
+          recipientMasked: result.message.recipientMasked,
+          createdAt: result.message.createdAt,
+        },
+        replayed: false,
+      }
+    } catch (error) {
+      // Any failure between reserve and a committed message row must refund.
+      // The enqueue branch already compensated itself, hence the guard.
+      if (!messageStored) {
+        await this.releaseReservation(
+          principal.tenantId,
+          messageId,
+          costCredits,
+          correlationId,
+          'post_reserve_failure',
+        )
+      }
+
+      throw error
+    }
+  }
+
+  /** Best-effort refund; a cleanup failure must not hide the original error. */
+  private async releaseReservation(
+    tenantId: string,
+    messageId: string,
+    amount: number,
+    requestId: string,
+    reason: string,
+  ): Promise<void> {
+    try {
+      await this.ledger.release(tenantId, {
+        messageId,
+        amount,
+        requestId,
+      })
+    } catch {
+      this.log.warn('dispatch.ledger.release_failed', {
+        tenant_id: tenantId,
+        message_id: messageId,
+        reason,
+      })
+    }
+  }
+
+  /**
+   * Compensation for a failed enqueue: refund credits, mark the message
+   * `FAILED` with ciphertext scrubbed, and drop the idempotency envelope so a
+   * retry can create a new message instead of replaying a false `202`.
+   */
+  private async rollbackEnqueueFailure(
+    tenantId: string,
+    messageId: string,
+    amount: number,
+    requestId: string,
+    idempotencyKey: string,
+  ): Promise<void> {
+    await this.releaseReservation(
+      tenantId,
+      messageId,
+      amount,
+      requestId,
+      'enqueue_failed',
+    )
+
+    try {
+      const marked = await this.repo.markTerminalAndScrubSensitive(
+        tenantId,
+        messageId,
+        'FAILED',
+        null,
+        'ENQUEUE_FAILED',
+      )
+
+      if (marked === null) {
+        this.log.warn('dispatch.message.mark_failed_noop', {
+          tenant_id: tenantId,
+          message_id: messageId,
+        })
+      }
+    } catch {
+      this.log.warn('dispatch.message.mark_failed_failed', {
+        tenant_id: tenantId,
+        message_id: messageId,
+      })
+    }
+
+    try {
+      await this.repo.deleteIdempotencyKey(tenantId, idempotencyKey)
+    } catch {
+      this.log.warn('dispatch.message.idempotency_cleanup_failed', {
+        tenant_id: tenantId,
+        message_id: messageId,
+      })
+    }
+  }
+}
