@@ -53,6 +53,8 @@ const idempotencyKeySchema = z
 export const idempotencyKeyHeaderSchema = z
   .object({
     'idempotency-key': idempotencyKeySchema,
+    /** W3C trace context, optional and never trusted without validation. */
+    traceparent: z.string().optional(),
   })
   .openapi('Dispatch.IdempotencyKeyHeader')
 

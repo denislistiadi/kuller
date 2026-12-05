@@ -33,10 +33,13 @@ import type { ChannelsService } from '../channels'
 import type { LedgerService } from '../ledger'
 import type {
   DeliveryAttemptRecord,
+  DispatchMessagePayload,
   DispatchPurpose,
   DispatchRepo,
   IdempotencyKeyRecord,
   MessageRecord,
+  RecordDeliveryAttemptInput,
+  TerminalMessageStatus,
 } from './dispatch.repo'
 import type {
   MessageAcceptedDto,
@@ -55,10 +58,18 @@ const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000
 const AAD_PREFIX = 'dispatch:message'
 const ACCEPTED_RESPONSE_STATUS = 202
 
-/** Queue job payload for both queues (PRD §5.1/T15). */
+/**
+ * Queue job payload for both queues (PRD §5.1/T15).
+ *
+ * Jobs carry ids and failover metadata only: no recipient, OTP code,
+ * plaintext or ciphertext ever enters a queue message.
+ */
 export interface DispatchQueueJob {
   readonly tenantId: string
   readonly messageId: string
+  readonly purpose: DispatchPurpose
+  /** Failover position: `0` on the initial HTTP enqueue, then +1 per retry. */
+  readonly routeIndex: number
   readonly requestId: string
   /** W3C trace context, forwarded only when the caller supplied one. */
   readonly traceparent?: string
@@ -151,6 +162,60 @@ export async function decryptDispatchMessage(
       'Message payload could not be decrypted',
     )
   }
+}
+
+/**
+ * Build the exact provider-bound text from a decrypted payload (T15).
+ *
+ * Stored payloads are trusted only after an explicit shape check: a corrupt
+ * envelope fails closed with `INTERNAL` instead of sending a partial message.
+ * The formatter is deterministic so retries produce byte-identical text.
+ */
+export function renderDispatchText(
+  purpose: DispatchPurpose,
+  decryptedPayloadJson: string,
+): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(decryptedPayloadJson)
+  } catch {
+    throw new AppError('INTERNAL', 'Message payload is not valid JSON')
+  }
+
+  if (!isRecord(parsed)) {
+    throw new AppError('INTERNAL', 'Message payload is invalid')
+  }
+
+  if (purpose === 'otp') {
+    const code = parsed['code']
+    const ttlSeconds = parsed['ttlSeconds']
+
+    if (
+      typeof code !== 'string' ||
+      code.trim().length === 0 ||
+      typeof ttlSeconds !== 'number' ||
+      !Number.isFinite(ttlSeconds) ||
+      ttlSeconds <= 0
+    ) {
+      throw new AppError('INTERNAL', 'OTP message payload is invalid')
+    }
+
+    const ttlMinutes = Math.max(1, Math.ceil(ttlSeconds / 60))
+
+    return `Kode OTP Anda adalah ${code}. Berlaku selama ${ttlMinutes} menit. Jangan bagikan kode ini kepada siapa pun.`
+  }
+
+  if (purpose === 'notification') {
+    const text = parsed['text']
+
+    if (typeof text !== 'string' || text.trim().length === 0) {
+      throw new AppError('INTERNAL', 'Notification message payload is invalid')
+    }
+
+    return text
+  }
+
+  throw new AppError('INTERNAL', 'Message purpose is not recognized')
 }
 
 /**
@@ -365,10 +430,7 @@ function buildReplayResult(
 
 export class DispatchService {
   private readonly repo: DispatchRepo
-  private readonly channels: Pick<
-    ChannelsService,
-    'listActiveRoutesWithCredentials'
-  >
+  private readonly channels: Pick<ChannelsService, 'hasActiveRoute'>
   private readonly ledger: Pick<LedgerService, 'reserve' | 'release'>
   private readonly queuePublisher: QueuePublisher
   private readonly encryptionKeyBase64: string
@@ -376,7 +438,7 @@ export class DispatchService {
 
   constructor(
     repo: DispatchRepo,
-    channels: Pick<ChannelsService, 'listActiveRoutesWithCredentials'>,
+    channels: Pick<ChannelsService, 'hasActiveRoute'>,
     ledger: Pick<LedgerService, 'reserve' | 'release'>,
     queuePublisher: QueuePublisher,
     encryptionKeyBase64: string,
@@ -474,6 +536,70 @@ export class DispatchService {
     return { message, attempts }
   }
 
+  /**
+   * Queue-consumer ports. T15 (`src/queue.ts`) orchestrates through these
+   * methods instead of touching `D1DispatchRepo` (or Drizzle) directly.
+   */
+
+  /** Atomic `QUEUED -> PROCESSING` claim; `null` means another consumer won. */
+  async claimForProcessing(
+    tenantId: string,
+    messageId: string,
+  ): Promise<DispatchMessagePayload | null> {
+    return this.repo.claimMessageForProcessing(tenantId, messageId)
+  }
+
+  /** Queue-consumer lookup including the ciphertext columns. */
+  async getForDispatch(
+    tenantId: string,
+    messageId: string,
+  ): Promise<DispatchMessagePayload | null> {
+    return this.repo.findMessageForDispatch(tenantId, messageId)
+  }
+
+  /** Append one delivery attempt (idempotency is the caller's responsibility). */
+  async recordDeliveryAttempt(
+    tenantId: string,
+    input: RecordDeliveryAttemptInput,
+  ): Promise<DeliveryAttemptRecord> {
+    return this.repo.recordDeliveryAttempt(tenantId, input)
+  }
+
+  /** Terminal transition with ciphertext scrubbing for sensitive messages. */
+  async markTerminalAndScrubSensitive(
+    tenantId: string,
+    messageId: string,
+    status: TerminalMessageStatus,
+    providerMessageId?: string | null,
+    failureCode?: string | null,
+    activeSenderId?: string | null,
+  ): Promise<MessageRecord | null> {
+    return this.repo.markTerminalAndScrubSensitive(
+      tenantId,
+      messageId,
+      status,
+      providerMessageId ?? null,
+      failureCode ?? null,
+      undefined,
+      activeSenderId ?? null,
+    )
+  }
+
+  /** Records the sender currently handling the message (failover pointer). */
+  async updateActiveSender(
+    tenantId: string,
+    messageId: string,
+    activeSenderId: string,
+  ): Promise<MessageRecord | null> {
+    return this.repo.updateMessageStatus(
+      tenantId,
+      messageId,
+      'PROCESSING',
+      undefined,
+      activeSenderId,
+    )
+  }
+
   private async dispatchMessage(
     principal: Principal,
     idempotencyKey: string,
@@ -506,13 +632,14 @@ export class DispatchService {
       return buildReplayResult(existing)
     }
 
-    // 2. A tenant without an active route must not be charged.
-    const routes = await this.channels.listActiveRoutesWithCredentials(
+    // 2. A tenant without an active route must not be charged. The light
+    // `hasActiveRoute` check never reads or decrypts sender credentials.
+    const hasActiveRoute = await this.channels.hasActiveRoute(
       principal.tenantId,
       purpose,
     )
 
-    if (routes.length === 0) {
+    if (!hasActiveRoute) {
       this.log.warn('dispatch.message.no_active_channel', {
         tenant_id: principal.tenantId,
         purpose,
@@ -605,11 +732,15 @@ export class DispatchService {
           ? {
               tenantId: principal.tenantId,
               messageId,
+              purpose,
+              routeIndex: 0,
               requestId: correlationId,
             }
           : {
               tenantId: principal.tenantId,
               messageId,
+              purpose,
+              routeIndex: 0,
               requestId: correlationId,
               traceparent,
             }

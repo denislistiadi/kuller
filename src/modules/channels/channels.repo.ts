@@ -14,6 +14,7 @@ import {
   inArray,
   lt,
   or,
+  sql,
   type SQL,
 } from 'drizzle-orm'
 import type { DrizzleD1Database } from 'drizzle-orm/d1'
@@ -158,6 +159,15 @@ export interface ChannelsRepo {
     tenantId: string,
     purpose: ChannelPurpose,
   ): Promise<ActiveChannelRoute[]>
+
+  /**
+   * Lightweight availability check for the synchronous send pre-check.
+   *
+   * Uses `SELECT 1` over the same route/sender join as
+   * `listActiveRoutesOrdered` but never reads or decrypts `credentials_enc`,
+   * keeping the HTTP `POST` path cheap and secret-free.
+   */
+  hasActiveRoute(tenantId: string, purpose: ChannelPurpose): Promise<boolean>
 }
 
 type SenderRow = typeof senders.$inferSelect
@@ -572,5 +582,27 @@ export class D1ChannelsRepo implements ChannelsRepo {
       jitterMs: row.jitterMs,
       dailyCap: row.dailyCap,
     }))
+  }
+
+  async hasActiveRoute(
+    tenantId: string,
+    purpose: ChannelPurpose,
+  ): Promise<boolean> {
+    const [row] = await this.db
+      .select({ present: sql<number>`1` })
+      .from(channelRoutes)
+      .innerJoin(senders, eq(channelRoutes.senderId, senders.id))
+      .where(
+        and(
+          eq(channelRoutes.tenantId, tenantId),
+          eq(senders.tenantId, tenantId),
+          eq(channelRoutes.purpose, purpose),
+          eq(channelRoutes.enabled, 1),
+          eq(senders.status, 'active'),
+        ),
+      )
+      .limit(1)
+
+    return row !== undefined
   }
 }

@@ -30,11 +30,7 @@ import {
 } from '../../shared/errors'
 import type { LogFields, Logger, LogLevel } from '../../shared/log'
 import { createRouter } from '../../shared/router'
-import {
-  ChannelsService,
-  D1ChannelsRepo,
-  type ActiveRouteWithCredentials,
-} from '../channels'
+import { ChannelsService, D1ChannelsRepo } from '../channels'
 import { D1IdentityRepo, IdentityService } from '../identity'
 import {
   D1LedgerRepo,
@@ -49,10 +45,12 @@ import {
   dispatchPayloadAad,
   dispatchRecipientAad,
   dispatchRoutes,
+  renderDispatchText,
   type CreateMessageWithIdempotencyInput,
   type CreateMessageWithIdempotencyResult,
   type DeliveryAttemptRecord,
   type DispatchMessagePayload,
+  type DispatchPurpose,
   type DispatchRepo,
   type IdempotencyKeyRecord,
   type MessageRecord,
@@ -191,23 +189,6 @@ function storedAttempt(
   }
 }
 
-function activeRouteFixture(): ActiveRouteWithCredentials {
-  return {
-    routeId: 'route-unit-1',
-    tenantId: PRINCIPAL.tenantId,
-    purpose: 'otp',
-    priority: 1,
-    senderId: 'sender-unit-1',
-    senderName: 'Unit sender',
-    providerType: 'mock_wa',
-    senderIdentifier: '+628111111111',
-    baseDelayMs: 3000,
-    jitterMs: 4000,
-    dailyCap: 100,
-    credentials: { simulate: 'success' },
-  }
-}
-
 class FakeDispatchRepo implements DispatchRepo {
   readonly idempotency = new Map<string, IdempotencyKeyRecord>()
   readonly messages = new Map<string, MessageRecord>()
@@ -318,6 +299,32 @@ class FakeDispatchRepo implements DispatchRepo {
     return null
   }
 
+  async claimMessageForProcessing(
+    tenantId: string,
+    messageId: string,
+  ): Promise<DispatchMessagePayload | null> {
+    const message = this.messages.get(messageId)
+    const ciphertext = this.ciphertexts.get(messageId)
+
+    if (
+      message === undefined ||
+      message.tenantId !== tenantId ||
+      message.status !== 'QUEUED' ||
+      ciphertext === undefined
+    ) {
+      return null
+    }
+
+    const claimed: MessageRecord = { ...message, status: 'PROCESSING' }
+    this.messages.set(messageId, claimed)
+
+    return {
+      ...claimed,
+      recipientEnc: ciphertext.recipientEnc,
+      payloadEnc: ciphertext.payloadEnc,
+    }
+  }
+
   async recordDeliveryAttempt(
     tenantId: string,
     input: RecordDeliveryAttemptInput,
@@ -407,18 +414,18 @@ class FakeDispatchRepo implements DispatchRepo {
 }
 
 class FakeChannels {
-  routes: ActiveRouteWithCredentials[] = [activeRouteFixture()]
+  hasRoute = true
   readonly calls: Array<{
     tenantId: string
-    purpose: ActiveRouteWithCredentials['purpose']
+    purpose: DispatchPurpose
   }> = []
 
-  async listActiveRoutesWithCredentials(
+  async hasActiveRoute(
     tenantId: string,
-    purpose: ActiveRouteWithCredentials['purpose'],
-  ): Promise<ActiveRouteWithCredentials[]> {
+    purpose: DispatchPurpose,
+  ): Promise<boolean> {
     this.calls.push({ tenantId, purpose })
-    return this.routes
+    return this.hasRoute
   }
 }
 
@@ -610,6 +617,8 @@ describe('DispatchService sends (unit)', () => {
     expect(job).toEqual({
       tenantId: PRINCIPAL.tenantId,
       messageId: result.body.id,
+      purpose: 'otp',
+      routeIndex: 0,
       requestId: 'req-otp-1',
       traceparent: TRACEPARENT,
     })
@@ -677,6 +686,8 @@ describe('DispatchService sends (unit)', () => {
     expect(queue.notifJobs[0]).toEqual({
       tenantId: PRINCIPAL.tenantId,
       messageId: result.body.id,
+      purpose: 'notification',
+      routeIndex: 0,
       requestId: 'req-notif-1',
     })
     expect(JSON.stringify(queue.notifJobs)).not.toContain(NOTIF_TO)
@@ -701,6 +712,8 @@ describe('DispatchService sends (unit)', () => {
     expect(job).toEqual({
       tenantId: PRINCIPAL.tenantId,
       messageId: result.body.id,
+      purpose: 'otp',
+      routeIndex: 0,
       requestId: 'req-bad-trace',
     })
     expect(job).not.toHaveProperty('traceparent')
@@ -994,7 +1007,7 @@ describe('DispatchService failure handling (unit)', () => {
   it('rejects a send when the tenant has no active route', async () => {
     const harness = createHarness()
     const { channels, ledger, repo, queue, entries, service } = harness
-    channels.routes = []
+    channels.hasRoute = false
 
     await expect(
       service.sendOtp(
@@ -1194,6 +1207,70 @@ describe('decryptDispatchMessage (unit)', () => {
       status: 500,
       message: 'Message payload could not be decrypted',
     })
+  })
+})
+
+describe('renderDispatchText (unit)', () => {
+  it('renders a deterministic Indonesian OTP message with TTL in minutes', () => {
+    expect(
+      renderDispatchText(
+        'otp',
+        JSON.stringify({ code: OTP_CODE, ttlSeconds: 300 }),
+      ),
+    ).toBe(
+      `Kode OTP Anda adalah ${OTP_CODE}. Berlaku selama 5 menit. Jangan bagikan kode ini kepada siapa pun.`,
+    )
+
+    // Ceil to a minimum of one minute: 61 seconds -> 2, 1 second -> 1.
+    expect(
+      renderDispatchText(
+        'otp',
+        JSON.stringify({ code: OTP_CODE, ttlSeconds: 61 }),
+      ),
+    ).toContain('Berlaku selama 2 menit.')
+    expect(
+      renderDispatchText(
+        'otp',
+        JSON.stringify({ code: OTP_CODE, ttlSeconds: 1 }),
+      ),
+    ).toContain('Berlaku selama 1 menit.')
+  })
+
+  it('returns the stored notification text unchanged', () => {
+    expect(
+      renderDispatchText(
+        'notification',
+        JSON.stringify({ text: NOTIF_TEXT }),
+      ),
+    ).toBe(NOTIF_TEXT)
+  })
+
+  it('fails closed with INTERNAL for malformed payloads', () => {
+    const malformed: ReadonlyArray<{
+      readonly purpose: 'otp' | 'notification'
+      readonly payload: string
+    }> = [
+      { purpose: 'otp', payload: '{' },
+      { purpose: 'otp', payload: 'null' },
+      { purpose: 'otp', payload: '[]' },
+      { purpose: 'otp', payload: '{}' },
+      { purpose: 'otp', payload: '{"code":"123456"}' },
+      { purpose: 'otp', payload: '{"code":123456,"ttlSeconds":300}' },
+      { purpose: 'notification', payload: '{}' },
+      { purpose: 'notification', payload: '{"text":42}' },
+    ]
+
+    for (const { purpose, payload } of malformed) {
+      let error: unknown
+      try {
+        renderDispatchText(purpose, payload)
+      } catch (thrown) {
+        error = thrown
+      }
+
+      expect(isAppError(error)).toBe(true)
+      expect(error).toMatchObject({ code: 'INTERNAL', status: 500 })
+    }
   })
 })
 
@@ -1790,6 +1867,8 @@ describe('Dispatch HTTP & D1 integration', () => {
       {
         tenantId: TENANT_A,
         messageId: body.id,
+        purpose: 'otp',
+        routeIndex: 0,
         requestId,
         traceparent: TRACEPARENT,
       },
@@ -1848,6 +1927,8 @@ describe('Dispatch HTTP & D1 integration', () => {
     expect(queueControl.notifJobs[0]).toMatchObject({
       tenantId: TENANT_A,
       messageId: body.id,
+      purpose: 'notification',
+      routeIndex: 0,
     })
     expect(JSON.stringify(queueControl.notifJobs)).not.toContain(NOTIF_TO)
     expect(JSON.stringify(queueControl.notifJobs)).not.toContain(NOTIF_TEXT)
@@ -2304,5 +2385,135 @@ describe('Dispatch HTTP & D1 integration', () => {
       env,
     )
     expect(unknown.status).toBe(404)
+  })
+
+  it('claims a QUEUED message exactly once for processing', async () => {
+    const sent = await testApp.request(
+      '/v1/otp/send',
+      postInit(KEY_A, OTP_BODY, 'idem-http-claim'),
+      env,
+    )
+    expect(sent.status).toBe(202)
+    const sentBody = await readJson<MessageAcceptedBody>(sent)
+    const repo = new D1DispatchRepo(drizzle(env.DB))
+
+    // A foreign tenant can never claim the message.
+    await expect(
+      repo.claimMessageForProcessing(TENANT_B, sentBody.id),
+    ).resolves.toBeNull()
+
+    const claimed = await repo.claimMessageForProcessing(TENANT_A, sentBody.id)
+    if (claimed === null) throw new Error('Expected a successful claim')
+
+    expect(claimed).toMatchObject({
+      id: sentBody.id,
+      tenantId: TENANT_A,
+      purpose: 'otp',
+      status: 'PROCESSING',
+      isSensitive: true,
+    })
+    expect(claimed.recipientEnc).not.toBeNull()
+    expect(claimed.payloadEnc).not.toBeNull()
+    expect((await selectMessage(sentBody.id))?.status).toBe('PROCESSING')
+
+    // The CAS predicate only matches QUEUED: the duplicate loses.
+    await expect(
+      repo.claimMessageForProcessing(TENANT_A, sentBody.id),
+    ).resolves.toBeNull()
+    expect((await selectMessage(sentBody.id))?.status).toBe('PROCESSING')
+  })
+
+  it('allows SENT -> FAILED but never terminal downgrades', async () => {
+    const repo = new D1DispatchRepo(drizzle(env.DB))
+    const sentResponse = await testApp.request(
+      '/v1/otp/send',
+      postInit(KEY_A, OTP_BODY, 'idem-http-transition-sent'),
+      env,
+    )
+    expect(sentResponse.status).toBe(202)
+    const sentBody = await readJson<MessageAcceptedBody>(sentResponse)
+
+    const sent = await repo.markTerminalAndScrubSensitive(
+      TENANT_A,
+      sentBody.id,
+      'SENT',
+      'provider-sent-1',
+    )
+    expect(sent).toMatchObject({
+      status: 'SENT',
+      providerMessageId: 'provider-sent-1',
+      failureCode: null,
+    })
+
+    const sentRow = await selectMessage(sentBody.id)
+    expect(sentRow).toMatchObject({
+      is_sensitive: 1,
+      status: 'SENT',
+      provider_message_id: 'provider-sent-1',
+      recipient_enc: null,
+      payload_enc: null,
+    })
+
+    // Provider delivery failure after SENT is the legal T16 probe.
+    const failed = await repo.markTerminalAndScrubSensitive(
+      TENANT_A,
+      sentBody.id,
+      'FAILED',
+      null,
+      'PROVIDER_DELIVERY_FAILED',
+    )
+    expect(failed).toMatchObject({
+      status: 'FAILED',
+      providerMessageId: 'provider-sent-1',
+      failureCode: 'PROVIDER_DELIVERY_FAILED',
+    })
+
+    const failedRow = await selectMessage(sentBody.id)
+    expect(failedRow).toMatchObject({
+      is_sensitive: 1,
+      status: 'FAILED',
+      provider_message_id: 'provider-sent-1',
+      failure_code: 'PROVIDER_DELIVERY_FAILED',
+      recipient_enc: null,
+      payload_enc: null,
+    })
+
+    // FAILED and DELIVERED are terminal sinks.
+    await expect(
+      repo.markTerminalAndScrubSensitive(TENANT_A, sentBody.id, 'DELIVERED'),
+    ).resolves.toBeNull()
+    await expect(
+      repo.markTerminalAndScrubSensitive(TENANT_A, sentBody.id, 'SENT'),
+    ).resolves.toBeNull()
+    expect((await selectMessage(sentBody.id))?.status).toBe('FAILED')
+
+    // DELIVERED -> FAILED is equally illegal.
+    const deliveredResponse = await testApp.request(
+      '/v1/otp/send',
+      postInit(KEY_A, OTP_BODY, 'idem-http-transition-delivered'),
+      env,
+    )
+    expect(deliveredResponse.status).toBe(202)
+    const deliveredBody = await readJson<MessageAcceptedBody>(
+      deliveredResponse,
+    )
+
+    const delivered = await repo.markTerminalAndScrubSensitive(
+      TENANT_A,
+      deliveredBody.id,
+      'DELIVERED',
+    )
+    expect(delivered?.status).toBe('DELIVERED')
+
+    await expect(
+      repo.markTerminalAndScrubSensitive(
+        TENANT_A,
+        deliveredBody.id,
+        'FAILED',
+        null,
+        'LATE_FAILURE',
+      ),
+    ).resolves.toBeNull()
+    expect((await selectMessage(deliveredBody.id))?.status).toBe('DELIVERED')
   })
 })

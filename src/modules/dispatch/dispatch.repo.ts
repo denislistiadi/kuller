@@ -14,6 +14,9 @@
  *   transaction before any message row is committed. The failed batch is then
  *   inspected: the same `request_hash` is an idempotent replay, a different one
  *   is `CONFLICT`.
+ * - `claimMessageForProcessing` is a single compare-and-set `UPDATE ... WHERE
+ *   status = 'QUEUED' RETURNING ...`, so exactly one duplicate queue consumer
+ *   can transition a message into `PROCESSING`.
  * - `markTerminalAndScrubSensitive` nulls both ciphertext columns in the same
  *   SQL `UPDATE` that writes the terminal status, using
  *   `CASE WHEN is_sensitive = 1`. The `WHERE` clause also restricts legal
@@ -217,6 +220,17 @@ export interface DispatchRepo {
     messageId: string,
   ): Promise<DispatchMessagePayload | null>
 
+  /**
+   * Atomic compare-and-set claim for the queue consumer: only a `QUEUED`
+   * message can become `PROCESSING`. A duplicate consumer receives `null`
+   * and must ack without doing work.
+   */
+  claimMessageForProcessing(
+    tenantId: string,
+    messageId: string,
+    updatedAt?: string,
+  ): Promise<DispatchMessagePayload | null>
+
   /** Appends one delivery attempt; rejects a cross-tenant `messageId`. */
   recordDeliveryAttempt(
     tenantId: string,
@@ -328,13 +342,16 @@ function assertValidEnum<T extends string>(
 /**
  * Legal source states for a terminal transition:
  * - `DELIVERED` may follow `QUEUED` / `PROCESSING` / `SENT` (provider callback).
- * - `SENT` and `FAILED` may only follow an active message, never another
- *   terminal state.
+ * - `FAILED` may also follow `SENT` (provider delivery failure webhook).
+ * - `SENT` may only follow an active message, never another terminal state.
+ * In particular `FAILED -> SENT/DELIVERED` and `DELIVERED -> *` stay illegal.
  */
 function terminalTransitionSources(
   status: TerminalMessageStatus,
 ): readonly MessageStatus[] {
-  if (status === 'DELIVERED') return ['QUEUED', 'PROCESSING', 'SENT']
+  if (status === 'DELIVERED' || status === 'FAILED') {
+    return ['QUEUED', 'PROCESSING', 'SENT']
+  }
 
   return ['QUEUED', 'PROCESSING']
 }
@@ -852,6 +869,33 @@ export class D1DispatchRepo implements DispatchRepo {
         and(eq(messages.tenantId, tenantId), eq(messages.id, messageId)),
       )
       .limit(1)
+
+    return row === undefined ? null : toDispatchMessagePayload(row)
+  }
+
+  async claimMessageForProcessing(
+    tenantId: string,
+    messageId: string,
+    updatedAt?: string,
+  ): Promise<DispatchMessagePayload | null> {
+    assertNonEmptyText(tenantId, 'Tenant id')
+    assertNonEmptyText(messageId, 'Message id')
+    const effectiveUpdatedAt = updatedAt ?? currentIsoTimestamp()
+
+    // One atomic CAS statement: the `status = 'QUEUED'` predicate makes the
+    // claim exclusive, and `RETURNING` yields the ciphertext the consumer
+    // needs. A duplicate consumer updates no row and gets `null`.
+    const [row] = await this.db
+      .update(messages)
+      .set({ status: 'PROCESSING', updatedAt: effectiveUpdatedAt })
+      .where(
+        and(
+          eq(messages.tenantId, tenantId),
+          eq(messages.id, messageId),
+          eq(messages.status, 'QUEUED'),
+        ),
+      )
+      .returning()
 
     return row === undefined ? null : toDispatchMessagePayload(row)
   }
