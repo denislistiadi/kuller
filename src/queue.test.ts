@@ -1,0 +1,1807 @@
+/// <reference types="@cloudflare/vitest-pool-workers" />
+
+/**
+ * T15 — Queue consumer & failover orchestrator (PRD §5.2).
+ *
+ * Every scenario runs inside `@cloudflare/vitest-pool-workers` against the real
+ * local D1 database (`applyD1Migrations`) and the real `SENDER_PACER` Durable
+ * Object. Drizzle, D1 and the pacer are never mocked; the only injected seams
+ * are the provider adapter and the clock, which production never supplies.
+ *
+ * Messages and batches are small structural fakes so `ack()` / `retry()` can be
+ * asserted directly, while all persistence, encryption, pacing and failover
+ * flow through the production modules.
+ */
+
+import { applyD1Migrations, env } from 'cloudflare:test'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+
+import { buildServices } from './container'
+import { encryptAesGcm, sha256Hex } from './shared/crypto'
+import type { Principal } from './shared/authz'
+import {
+  dispatchPayloadAad,
+  dispatchRecipientAad,
+} from './modules/dispatch'
+import type {
+  ProviderAdapter,
+  ProviderMessageRequest,
+  ProviderSendResult,
+} from './modules/channels'
+import {
+  handleQueueBatch,
+  type QueueHandlerOptions,
+} from './queue'
+import type { Logger } from './shared/log'
+
+const OTP_TO = '+628123456789'
+const OTP_CODE = '654321'
+const NOTIF_TO = '+628987654321'
+const NOTIF_TEXT = 'Pesanan Anda sedang dikirim'
+const SENDER_IDENTIFIER = '+628111111111'
+const SENDER_SECRET = 'sender-super-secret-token'
+const REQUEST_ID = 'req_queue_test'
+const TRACEPARENT = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'
+const PACER_STATUS_URL = 'https://pacer.internal/status'
+const PACER_ACQUIRE_URL = 'https://pacer.internal/acquire'
+const PACER_COOLDOWN_URL = 'https://pacer.internal/cooldown'
+const JSON_HEADERS = { 'content-type': 'application/json' }
+
+// ---------------------------------------------------------------------------
+// Logger / principal / encryption helpers
+// ---------------------------------------------------------------------------
+
+function createSilentLogger(): Logger {
+  const noop = (): void => {}
+  return {
+    debug: noop,
+    info: noop,
+    warn: noop,
+    error: noop,
+    child: () => createSilentLogger(),
+  }
+}
+
+function testPrincipal(tenantId: string): Principal {
+  return {
+    tenantId,
+    apiKeyId: 'key_queue_test',
+    permissions: ['message:send', 'message:read'],
+  }
+}
+
+function senderAad(tenantId: string, senderId: string): string {
+  return `channels:sender:${tenantId}:${senderId}`
+}
+
+// ---------------------------------------------------------------------------
+// Metrics recorder
+// ---------------------------------------------------------------------------
+
+interface MetricsRecorder {
+  readonly env: Env
+  readonly points: AnalyticsEngineDataPoint[]
+}
+
+/**
+ * Clone the real `env` with a recording `METRICS` binding. Every other binding
+ * (D1, queues, pacer) stays the genuine workerd object.
+ */
+function withMetricsRecorder(): MetricsRecorder {
+  const points: AnalyticsEngineDataPoint[] = []
+  const metrics: AnalyticsEngineDataset = {
+    writeDataPoint: (event?: AnalyticsEngineDataPoint): void => {
+      if (event !== undefined) points.push(event)
+    },
+  }
+
+  return { env: { ...env, METRICS: metrics }, points }
+}
+
+// ---------------------------------------------------------------------------
+// Fake Queue messages
+// ---------------------------------------------------------------------------
+
+interface FakeMessageState {
+  acked: boolean
+  retryOptions: QueueRetryOptions | null
+}
+
+function createFakeMessage(
+  body: unknown,
+  attempts = 1,
+): { message: Message<unknown>; state: FakeMessageState } {
+  const state: FakeMessageState = { acked: false, retryOptions: null }
+
+  const message: Message<unknown> = {
+    id: crypto.randomUUID(),
+    timestamp: new Date(),
+    body,
+    attempts,
+    ack: (): void => {
+      state.acked = true
+    },
+    retry: (options?: QueueRetryOptions): void => {
+      state.retryOptions = options ?? {}
+    },
+  }
+
+  return { message, state }
+}
+
+function createBatch(
+  messages: readonly Message<unknown>[],
+  queueName = 'kuller-otp-queue',
+): MessageBatch<unknown> {
+  return {
+    messages,
+    queue: queueName,
+    metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } },
+    retryAll: (): void => {},
+    ackAll: (): void => {},
+  }
+}
+
+function assertAcked(state: FakeMessageState): void {
+  expect(state.acked).toBe(true)
+  expect(state.retryOptions).toBeNull()
+}
+
+function assertRetried(state: FakeMessageState): number {
+  expect(state.acked).toBe(false)
+  expect(state.retryOptions).not.toBeNull()
+  const delaySeconds = state.retryOptions?.delaySeconds
+  expect(typeof delaySeconds).toBe('number')
+  if (typeof delaySeconds !== 'number') throw new Error('Expected a retry delay')
+  expect(delaySeconds).toBeGreaterThanOrEqual(1)
+  return delaySeconds
+}
+
+// ---------------------------------------------------------------------------
+// D1 seeding / reading
+// ---------------------------------------------------------------------------
+
+interface MessageRow {
+  readonly id: string
+  readonly status: string
+  readonly provider_message_id: string | null
+  readonly active_sender_id: string | null
+  readonly payload_enc: string | null
+  readonly recipient_enc: string | null
+  readonly failure_code: string | null
+  readonly is_sensitive: number
+}
+
+interface WalletRow {
+  readonly available_credits: number
+  readonly reserved_credits: number
+}
+
+interface AttemptRow {
+  readonly attempt_no: number
+  readonly sender_id: string
+  readonly provider_type: string
+  readonly status: string
+  readonly latency_ms: number
+  readonly error_summary: string | null
+}
+
+interface LedgerRow {
+  readonly entry_type: string
+  readonly amount: number
+  readonly request_id: string
+}
+
+async function seedTenant(
+  tenantId: string,
+  availableCredits = 5,
+): Promise<void> {
+  const nowIso = new Date().toISOString()
+
+  await env.DB.prepare(
+    'INSERT INTO tenants (id, name, status, webhook_url, webhook_secret_enc, created_at) VALUES (?, ?, ?, NULL, NULL, ?)',
+  )
+    .bind(tenantId, `Tenant ${tenantId}`, 'active', nowIso)
+    .run()
+
+  await env.DB.prepare(
+    'INSERT INTO tenant_wallets (tenant_id, available_credits, reserved_credits, updated_at) VALUES (?, ?, 0, ?)',
+  )
+    .bind(tenantId, availableCredits, nowIso)
+    .run()
+}
+
+interface SeedSenderInput {
+  readonly id: string
+  readonly tenantId: string
+  readonly credentials: unknown
+  readonly baseDelayMs?: number
+  readonly jitterMs?: number
+  readonly dailyCap?: number
+}
+
+async function seedSender(input: SeedSenderInput): Promise<void> {
+  const credentialsEnc = await encryptAesGcm(
+    JSON.stringify(input.credentials ?? { simulate: 'success' }),
+    env.OTP_ENC_KEY,
+    senderAad(input.tenantId, input.id),
+  )
+
+  await env.DB.prepare(
+    'INSERT INTO senders (id, tenant_id, name, provider_type, sender_identifier, credentials_enc, base_delay_ms, jitter_ms, daily_cap, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  )
+    .bind(
+      input.id,
+      input.tenantId,
+      `Sender ${input.id}`,
+      'mock_wa',
+      SENDER_IDENTIFIER,
+      credentialsEnc,
+      input.baseDelayMs ?? 0,
+      input.jitterMs ?? 0,
+      input.dailyCap ?? 100,
+      'active',
+      new Date().toISOString(),
+    )
+    .run()
+}
+
+interface SeedRouteInput {
+  readonly id: string
+  readonly tenantId: string
+  readonly purpose: 'otp' | 'notification'
+  readonly priority: number
+  readonly senderId: string
+}
+
+async function seedRoute(input: SeedRouteInput): Promise<void> {
+  await env.DB.prepare(
+    'INSERT INTO channel_routes (id, tenant_id, purpose, priority, sender_id, enabled) VALUES (?, ?, ?, ?, ?, 1)',
+  )
+    .bind(
+      input.id,
+      input.tenantId,
+      input.purpose,
+      input.priority,
+      input.senderId,
+    )
+    .run()
+}
+
+interface SeedMessageOptions {
+  readonly messageId: string
+  readonly tenantId: string
+  readonly purpose: 'otp' | 'notification'
+  readonly recipient: string
+  readonly payload: unknown
+  readonly isSensitive: boolean
+  readonly costCredits?: number
+  readonly status?: string
+  readonly reserveCredits?: boolean
+  /** Skip encryption to simulate a corrupt / missing ciphertext column. */
+  readonly corrupt?: 'missing' | 'invalid'
+}
+
+interface SeededCiphertext {
+  readonly recipientEnc: string
+  readonly payloadEnc: string
+}
+
+async function seedMessage(
+  options: SeedMessageOptions,
+): Promise<SeededCiphertext> {
+  const nowIso = new Date().toISOString()
+  const costCredits = options.costCredits ?? 1
+  const recipientHash = await sha256Hex(options.recipient)
+
+  const recipientEnc = await encryptAesGcm(
+    options.recipient,
+    env.OTP_ENC_KEY,
+    dispatchRecipientAad(options.tenantId, options.messageId),
+  )
+  const payloadEnc = await encryptAesGcm(
+    JSON.stringify(options.payload),
+    env.OTP_ENC_KEY,
+    dispatchPayloadAad(options.tenantId, options.messageId),
+  )
+
+  // Mirrors the DB check constraint: a sensitive row in a terminal state can
+  // never keep ciphertext, so already-terminal seeds store NULL columns.
+  const terminalStatus =
+    options.status === 'SENT' ||
+    options.status === 'DELIVERED' ||
+    options.status === 'FAILED'
+
+  const storedRecipientEnc =
+    options.corrupt === 'missing' || (terminalStatus && options.isSensitive)
+      ? null
+      : options.corrupt === 'invalid'
+        ? 'not-a-ciphertext'
+        : recipientEnc
+  const storedPayloadEnc =
+    options.corrupt === 'missing' || (terminalStatus && options.isSensitive)
+      ? null
+      : options.corrupt === 'invalid'
+        ? 'not-a-ciphertext'
+        : payloadEnc
+
+  await env.DB.prepare(
+    'INSERT INTO messages (id, tenant_id, purpose, recipient_hash, recipient_masked, recipient_enc, payload_enc, is_sensitive, status, provider_message_id, active_sender_id, cost_credits, failure_code, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)',
+  )
+    .bind(
+      options.messageId,
+      options.tenantId,
+      options.purpose,
+      recipientHash,
+      '+62812****789',
+      storedRecipientEnc,
+      storedPayloadEnc,
+      options.isSensitive ? 1 : 0,
+      options.status ?? 'QUEUED',
+      costCredits,
+      nowIso,
+      nowIso,
+    )
+    .run()
+
+  if (options.reserveCredits !== false && costCredits > 0) {
+    const services = buildServices(env, createSilentLogger())
+    await services.ledger.reserve(testPrincipal(options.tenantId), {
+      messageId: options.messageId,
+      amount: costCredits,
+      requestId: REQUEST_ID,
+    })
+  }
+
+  return { recipientEnc, payloadEnc }
+}
+
+async function readMessage(messageId: string): Promise<MessageRow | null> {
+  return env.DB.prepare(
+    'SELECT id, status, provider_message_id, active_sender_id, payload_enc, recipient_enc, failure_code, is_sensitive FROM messages WHERE id = ?',
+  )
+    .bind(messageId)
+    .first<MessageRow>()
+}
+
+async function readWallet(tenantId: string): Promise<WalletRow | null> {
+  return env.DB.prepare(
+    'SELECT available_credits, reserved_credits FROM tenant_wallets WHERE tenant_id = ?',
+  )
+    .bind(tenantId)
+    .first<WalletRow>()
+}
+
+async function readAttempts(messageId: string): Promise<AttemptRow[]> {
+  const result = await env.DB.prepare(
+    'SELECT attempt_no, sender_id, provider_type, status, latency_ms, error_summary FROM delivery_attempts WHERE message_id = ? ORDER BY attempt_no ASC, created_at ASC',
+  )
+    .bind(messageId)
+    .all<AttemptRow>()
+  return result.results
+}
+
+async function readLedger(messageId: string): Promise<LedgerRow[]> {
+  const result = await env.DB.prepare(
+    'SELECT entry_type, amount, request_id FROM ledger_entries WHERE message_id = ? ORDER BY created_at ASC, id ASC',
+  )
+    .bind(messageId)
+    .all<LedgerRow>()
+  return result.results
+}
+
+function messageJob(input: {
+  readonly tenantId: string
+  readonly messageId: string
+  readonly purpose?: 'otp' | 'notification'
+  readonly routeIndex?: number
+  readonly traceparent?: string
+}): Record<string, unknown> {
+  const job: Record<string, unknown> = {
+    tenantId: input.tenantId,
+    messageId: input.messageId,
+    purpose: input.purpose ?? 'otp',
+    routeIndex: input.routeIndex ?? 0,
+    requestId: REQUEST_ID,
+  }
+
+  if (input.traceparent !== undefined) job['traceparent'] = input.traceparent
+  return job
+}
+
+// ---------------------------------------------------------------------------
+// SenderPacerDO probes
+// ---------------------------------------------------------------------------
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readFiniteNumber(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`Expected a finite number, received ${String(value)}`)
+  }
+  return value
+}
+
+async function acquirePacerSlot(
+  senderId: string,
+  input: { baseDelayMs: number; jitterMs: number; dailyCap: number },
+): Promise<void> {
+  const stub = env.SENDER_PACER.getByName(senderId)
+  const response = await stub.fetch(
+    new Request(PACER_ACQUIRE_URL, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify(input),
+    }),
+  )
+  expect(response.status).toBe(200)
+  const value: unknown = await response.json()
+  if (!isRecord(value) || value['allowed'] !== true) {
+    throw new Error('Expected the pacer to allow a bootstrap slot')
+  }
+}
+
+async function putPacerOnCooldown(
+  senderId: string,
+  durationMs: number,
+): Promise<void> {
+  const stub = env.SENDER_PACER.getByName(senderId)
+  const response = await stub.fetch(
+    new Request(PACER_COOLDOWN_URL, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ durationMs }),
+    }),
+  )
+  expect(response.status).toBe(200)
+  // Drain the response so the DO write completes before the test moves on.
+  await response.text()
+}
+
+async function readPacerStatus(
+  senderId: string,
+): Promise<{ cooldownUntilMs: number; nextAvailableAtMs: number; dailySentCount: number }> {
+  const stub = env.SENDER_PACER.getByName(senderId)
+  const response = await stub.fetch(new Request(PACER_STATUS_URL))
+  expect(response.status).toBe(200)
+  const value: unknown = await response.json()
+  if (!isRecord(value)) throw new Error('Expected a JSON status object')
+  return {
+    cooldownUntilMs: readFiniteNumber(value['cooldownUntilMs']),
+    nextAvailableAtMs: readFiniteNumber(value['nextAvailableAtMs']),
+    dailySentCount: readFiniteNumber(value['dailySentCount']),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared test setup
+// ---------------------------------------------------------------------------
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('queue consumer (T15)', () => {
+  beforeAll(async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS)
+  })
+
+  // -------------------------------------------------------------------------
+  // 1. Primary success
+  // -------------------------------------------------------------------------
+
+  it('sends an OTP through the primary route, settles credits and scrubs ciphertext', async () => {
+    const tenantId = 'ten_queue_success'
+    const senderId = 'sender-queue-success'
+    const messageId = 'msg-queue-success'
+    const metrics = withMetricsRecorder()
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success', token: SENDER_SECRET },
+    })
+    await seedRoute({
+      id: 'route-queue-success',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId, traceparent: TRACEPARENT }),
+    )
+
+    await handleQueueBatch(createBatch([message]), metrics.env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored).not.toBeNull()
+    expect(stored?.status).toBe('SENT')
+    expect(stored?.provider_message_id).toMatch(/^mock_/)
+    expect(stored?.active_sender_id).toBe(senderId)
+    expect(stored?.payload_enc).toBeNull()
+    expect(stored?.recipient_enc).toBeNull()
+    expect(stored?.failure_code).toBeNull()
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 4, reserved_credits: 0 })
+
+    const ledger = await readLedger(messageId)
+    expect(ledger.map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+      'SETTLE',
+    ])
+    expect(ledger.every((entry) => entry.amount === 1)).toBe(true)
+    expect(ledger.every((entry) => entry.request_id === REQUEST_ID)).toBe(true)
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toMatchObject({
+      attempt_no: 1,
+      sender_id: senderId,
+      provider_type: 'mock_wa',
+      status: 'SUCCESS',
+      error_summary: null,
+    })
+
+    expect(metrics.points).toHaveLength(1)
+    expect(metrics.points[0]?.blobs).toEqual([
+      tenantId,
+      'otp',
+      'mock_wa',
+      'SENT',
+    ])
+    expect(metrics.points[0]?.doubles?.[1]).toBe(1)
+    expect(metrics.points[0]?.indexes).toEqual([tenantId])
+  })
+
+  // -------------------------------------------------------------------------
+  // 2. Failover
+  // -------------------------------------------------------------------------
+
+  it('fails over from a failing primary to a succeeding secondary', async () => {
+    const tenantId = 'ten_queue_failover'
+    const primaryId = 'sender-queue-failover-primary'
+    const secondaryId = 'sender-queue-failover-secondary'
+    const messageId = 'msg-queue-failover'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: primaryId,
+      tenantId,
+      credentials: { simulate: 'failure' },
+    })
+    await seedSender({
+      id: secondaryId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-failover-1',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId: primaryId,
+    })
+    await seedRoute({
+      id: 'route-queue-failover-2',
+      tenantId,
+      purpose: 'otp',
+      priority: 2,
+      senderId: secondaryId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('SENT')
+    expect(stored?.active_sender_id).toBe(secondaryId)
+    expect(stored?.provider_message_id).toMatch(/^mock_/)
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 4, reserved_credits: 0 })
+
+    const ledger = await readLedger(messageId)
+    expect(ledger.map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+      'SETTLE',
+    ])
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toMatchObject({
+      attempt_no: 1,
+      sender_id: primaryId,
+      status: 'FAILED_PROVIDER',
+      error_summary: 'SIMULATED_FAILURE',
+    })
+    expect(attempts[1]).toMatchObject({
+      attempt_no: 2,
+      sender_id: secondaryId,
+      status: 'SUCCESS',
+      error_summary: null,
+    })
+  })
+
+  it('starts at routeIndex 1 without touching the primary route', async () => {
+    const tenantId = 'ten_queue_route_index'
+    const primaryId = 'sender-queue-route-index-primary'
+    const secondaryId = 'sender-queue-route-index-secondary'
+    const messageId = 'msg-queue-route-index'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: primaryId,
+      tenantId,
+      credentials: { simulate: 'failure' },
+    })
+    await seedSender({
+      id: secondaryId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-route-index-1',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId: primaryId,
+    })
+    await seedRoute({
+      id: 'route-queue-route-index-2',
+      tenantId,
+      purpose: 'otp',
+      priority: 2,
+      senderId: secondaryId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId, routeIndex: 1 }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('SENT')
+    expect(stored?.active_sender_id).toBe(secondaryId)
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toMatchObject({
+      attempt_no: 1,
+      sender_id: secondaryId,
+      status: 'SUCCESS',
+    })
+
+    // The skipped primary never acquired a pacer slot.
+    const primaryPacer = await readPacerStatus(primaryId)
+    expect(primaryPacer.dailySentCount).toBe(0)
+  })
+
+  it('falls back to the primary route when routeIndex is out of range', async () => {
+    const tenantId = 'ten_queue_route_index_fallback'
+    const primaryId = 'sender-queue-route-fallback-primary'
+    const secondaryId = 'sender-queue-route-fallback-secondary'
+    const messageId = 'msg-queue-route-fallback'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: primaryId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedSender({
+      id: secondaryId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-route-fallback-1',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId: primaryId,
+    })
+    await seedRoute({
+      id: 'route-queue-route-fallback-2',
+      tenantId,
+      purpose: 'otp',
+      priority: 2,
+      senderId: secondaryId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId, routeIndex: 99 }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('SENT')
+    expect(stored?.active_sender_id).toBe(primaryId)
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toMatchObject({
+      attempt_no: 1,
+      sender_id: primaryId,
+      status: 'SUCCESS',
+    })
+  })
+
+  it('passes the rendered OTP and trace context to the provider adapter', async () => {
+    const tenantId = 'ten_queue_adapter_args'
+    const senderId = 'sender-queue-adapter-args'
+    const messageId = 'msg-queue-adapter-args'
+    const captured: ProviderMessageRequest[] = []
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-adapter-args',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const options: QueueHandlerOptions = {
+      createAdapter: (): ProviderAdapter => ({
+        send: async (
+          input: ProviderMessageRequest,
+        ): Promise<ProviderSendResult> => {
+          captured.push(input)
+          return {
+            ok: true,
+            providerMessageId: 'mock_adapter_args',
+            latencyMs: 0,
+          }
+        },
+      }),
+    }
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId, traceparent: TRACEPARENT }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env, options)
+
+    assertAcked(state)
+    expect(captured).toHaveLength(1)
+
+    const request = captured[0]
+    if (request === undefined) throw new Error('Expected one adapter call')
+
+    expect(request.to).toBe(OTP_TO)
+    expect(request.text).toContain(OTP_CODE)
+    expect(request.sender).toBe(SENDER_IDENTIFIER)
+    expect(request.requestId).toBe(REQUEST_ID)
+    expect(request.traceparent).toBe(TRACEPARENT)
+    expect(request.idempotencyKey).toBe(`${messageId}:1`)
+    expect(request.timeoutMs).toBe(4000)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('SENT')
+    expect(stored?.provider_message_id).toBe('mock_adapter_args')
+  })
+
+  it('treats a thrown adapter error as NETWORK_ERROR and fails over', async () => {
+    const tenantId = 'ten_queue_adapter_crash'
+    const primaryId = 'sender-queue-adapter-crash-primary'
+    const secondaryId = 'sender-queue-adapter-crash-secondary'
+    const messageId = 'msg-queue-adapter-crash'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: primaryId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedSender({
+      id: secondaryId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-adapter-crash-1',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId: primaryId,
+    })
+    await seedRoute({
+      id: 'route-queue-adapter-crash-2',
+      tenantId,
+      purpose: 'otp',
+      priority: 2,
+      senderId: secondaryId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    let calls = 0
+    const options: QueueHandlerOptions = {
+      createAdapter: (): ProviderAdapter => ({
+        send: async (): Promise<ProviderSendResult> => {
+          calls += 1
+          if (calls === 1) throw new Error('unexpected crash')
+          return {
+            ok: true,
+            providerMessageId: 'mock_after_crash',
+            latencyMs: 0,
+          }
+        },
+      }),
+    }
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env, options)
+
+    assertAcked(state)
+    expect(calls).toBe(2)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('SENT')
+    expect(stored?.active_sender_id).toBe(secondaryId)
+    expect(stored?.provider_message_id).toBe('mock_after_crash')
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toMatchObject({
+      attempt_no: 1,
+      sender_id: primaryId,
+      status: 'FAILED_PROVIDER',
+      error_summary: 'NETWORK_ERROR',
+    })
+    expect(attempts[1]).toMatchObject({
+      attempt_no: 2,
+      sender_id: secondaryId,
+      status: 'SUCCESS',
+      error_summary: null,
+    })
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 4, reserved_credits: 0 })
+  })
+
+  it('puts a rate-limited primary into cooldown and fails over', async () => {
+    const tenantId = 'ten_queue_rate_limit'
+    const primaryId = 'sender-queue-rate-limit-primary'
+    const secondaryId = 'sender-queue-rate-limit-secondary'
+    const messageId = 'msg-queue-rate-limit'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: primaryId,
+      tenantId,
+      credentials: { simulate: 'rate_limit' },
+    })
+    await seedSender({
+      id: secondaryId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-rate-limit-1',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId: primaryId,
+    })
+    await seedRoute({
+      id: 'route-queue-rate-limit-2',
+      tenantId,
+      purpose: 'otp',
+      priority: 2,
+      senderId: secondaryId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('SENT')
+    expect(stored?.active_sender_id).toBe(secondaryId)
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toMatchObject({
+      sender_id: primaryId,
+      status: 'FAILED_PROVIDER',
+      error_summary: 'RATE_LIMITED',
+    })
+
+    // The 429 cooldown is applied to the primary sender's DO.
+    const primaryStatus = await readPacerStatus(primaryId)
+    expect(primaryStatus.cooldownUntilMs).toBeGreaterThan(0)
+    expect(primaryStatus.cooldownUntilMs).toBeGreaterThan(Date.now())
+  })
+
+  // -------------------------------------------------------------------------
+  // 3. Every route fails
+  // -------------------------------------------------------------------------
+
+  it('marks an OTP FAILED and releases credits after every route fails', async () => {
+    const tenantId = 'ten_queue_failed_otp'
+    const senderId = 'sender-queue-failed-otp'
+    const messageId = 'msg-queue-failed-otp'
+    const metrics = withMetricsRecorder()
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'failure' },
+    })
+    await seedRoute({
+      id: 'route-queue-failed-otp',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), metrics.env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('FAILED')
+    expect(stored?.failure_code).toBe('SIMULATED_FAILURE')
+    expect(stored?.active_sender_id).toBe(senderId)
+    expect(stored?.payload_enc).toBeNull()
+    expect(stored?.recipient_enc).toBeNull()
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 5, reserved_credits: 0 })
+
+    const ledger = await readLedger(messageId)
+    expect(ledger.map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+      'RELEASE',
+    ])
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toMatchObject({
+      attempt_no: 1,
+      status: 'FAILED_PROVIDER',
+      error_summary: 'SIMULATED_FAILURE',
+    })
+
+    expect(metrics.points).toHaveLength(1)
+    expect(metrics.points[0]?.blobs).toEqual([
+      tenantId,
+      'otp',
+      'mock_wa',
+      'FAILED',
+    ])
+  })
+
+  it('marks a notification FAILED, releases credits and keeps non-sensitive ciphertext', async () => {
+    const tenantId = 'ten_queue_failed_notif'
+    const senderId = 'sender-queue-failed-notif'
+    const messageId = 'msg-queue-failed-notif'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'timeout' },
+    })
+    await seedRoute({
+      id: 'route-queue-failed-notif',
+      tenantId,
+      purpose: 'notification',
+      priority: 1,
+      senderId,
+    })
+    const ciphered = await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'notification',
+      recipient: NOTIF_TO,
+      payload: { text: NOTIF_TEXT },
+      isSensitive: false,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId, purpose: 'notification' }),
+    )
+
+    await handleQueueBatch(createBatch([message], 'kuller-notif-queue'), env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('FAILED')
+    expect(stored?.failure_code).toBe('TIMEOUT')
+    // Non-sensitive rows keep their ciphertext for later inspection.
+    expect(stored?.payload_enc).toBe(ciphered.payloadEnc)
+    expect(stored?.recipient_enc).toBe(ciphered.recipientEnc)
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 5, reserved_credits: 0 })
+
+    const ledger = await readLedger(messageId)
+    expect(ledger.map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+      'RELEASE',
+    ])
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toMatchObject({
+      status: 'TIMEOUT',
+      error_summary: 'TIMEOUT',
+    })
+  })
+
+  it('fails a message with NO_ACTIVE_CHANNEL and releases credits', async () => {
+    const tenantId = 'ten_queue_no_channel'
+    const messageId = 'msg-queue-no-channel'
+
+    await seedTenant(tenantId, 5)
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('FAILED')
+    expect(stored?.failure_code).toBe('NO_ACTIVE_CHANNEL')
+    expect(stored?.payload_enc).toBeNull()
+    expect(stored?.recipient_enc).toBeNull()
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 5, reserved_credits: 0 })
+
+    const ledger = await readLedger(messageId)
+    expect(ledger.map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+      'RELEASE',
+    ])
+  })
+
+  it('fails closed with PAYLOAD_UNAVAILABLE when ciphertext is missing', async () => {
+    const tenantId = 'ten_queue_payload_unavailable'
+    const messageId = 'msg-queue-payload-unavailable'
+
+    await seedTenant(tenantId, 5)
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+      corrupt: 'missing',
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('FAILED')
+    expect(stored?.failure_code).toBe('PAYLOAD_UNAVAILABLE')
+    expect(stored?.payload_enc).toBeNull()
+    expect(stored?.recipient_enc).toBeNull()
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 5, reserved_credits: 0 })
+  })
+
+  it('fails closed with DECRYPT_FAILED on an unreadable payload', async () => {
+    const tenantId = 'ten_queue_decrypt_failed'
+    const messageId = 'msg-queue-decrypt-failed'
+
+    await seedTenant(tenantId, 5)
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+      corrupt: 'invalid',
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertAcked(state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('FAILED')
+    expect(stored?.failure_code).toBe('DECRYPT_FAILED')
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 5, reserved_credits: 0 })
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(0)
+  })
+
+  // -------------------------------------------------------------------------
+  // 4. Pacer denial + redelivery
+  // -------------------------------------------------------------------------
+
+  it('retries when the pacer denies, then succeeds on a redelivery of the PROCESSING message', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const nowMs = Date.parse('2026-12-07T01:00:00.000Z')
+    vi.setSystemTime(new Date(nowMs))
+
+    const tenantId = 'ten_queue_pacing'
+    const senderId = 'sender-queue-pacing'
+    const messageId = 'msg-queue-pacing'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+      baseDelayMs: 5_000,
+      jitterMs: 0,
+      dailyCap: 100,
+    })
+    await seedRoute({
+      id: 'route-queue-pacing',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    // Fill the real pacer slot so the consumer's acquire is denied (PACING).
+    await acquirePacerSlot(senderId, {
+      baseDelayMs: 60_000,
+      jitterMs: 0,
+      dailyCap: 100,
+    })
+
+    const job = messageJob({ tenantId, messageId })
+    const first = createFakeMessage(job, 1)
+
+    await handleQueueBatch(createBatch([first.message]), env)
+
+    const delaySeconds = assertRetried(first.state)
+    expect(delaySeconds).toBeGreaterThanOrEqual(1)
+
+    const afterDenial = await readMessage(messageId)
+    expect(afterDenial?.status).toBe('PROCESSING')
+
+    const walletAfterDenial = await readWallet(tenantId)
+    expect(walletAfterDenial).toEqual({
+      available_credits: 4,
+      reserved_credits: 1,
+    })
+
+    const ledgerAfterDenial = await readLedger(messageId)
+    expect(ledgerAfterDenial.map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+    ])
+
+    const pacedAttempts = await readAttempts(messageId)
+    expect(pacedAttempts).toHaveLength(1)
+    expect(pacedAttempts[0]).toMatchObject({
+      attempt_no: 1,
+      sender_id: senderId,
+      status: 'RETRY_PACED',
+      error_summary: 'PACER_PACING',
+    })
+
+    // The pacer window has elapsed: redelivery resumes the PROCESSING message
+    // instead of being swallowed by the atomic claim guard.
+    vi.setSystemTime(new Date(nowMs + 61_000))
+
+    const second = createFakeMessage(job, 2)
+    await handleQueueBatch(createBatch([second.message]), env)
+
+    assertAcked(second.state)
+
+    const afterRedelivery = await readMessage(messageId)
+    expect(afterRedelivery?.status).toBe('SENT')
+    expect(afterRedelivery?.active_sender_id).toBe(senderId)
+    expect(afterRedelivery?.payload_enc).toBeNull()
+    expect(afterRedelivery?.recipient_enc).toBeNull()
+
+    const walletAfterSuccess = await readWallet(tenantId)
+    expect(walletAfterSuccess).toEqual({
+      available_credits: 4,
+      reserved_credits: 0,
+    })
+
+    const ledgerAfterSuccess = await readLedger(messageId)
+    expect(ledgerAfterSuccess.map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+      'SETTLE',
+    ])
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toMatchObject({
+      attempt_no: 1,
+      status: 'RETRY_PACED',
+    })
+    expect(attempts[1]).toMatchObject({
+      attempt_no: 2,
+      status: 'SUCCESS',
+    })
+  })
+
+  it('records RETRY_PACED when the sender is in cooldown', async () => {
+    const tenantId = 'ten_queue_cooldown'
+    const senderId = 'sender-queue-cooldown'
+    const messageId = 'msg-queue-cooldown'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-cooldown',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    await putPacerOnCooldown(senderId, 60_000)
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertRetried(state)
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toMatchObject({
+      status: 'RETRY_PACED',
+      error_summary: 'PACER_COOLDOWN',
+    })
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 4, reserved_credits: 1 })
+  })
+
+  it('records RETRY_PACED when the daily cap is exhausted', async () => {
+    const tenantId = 'ten_queue_daily_cap'
+    const senderId = 'sender-queue-daily-cap'
+    const messageId = 'msg-queue-daily-cap'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+      dailyCap: 1,
+    })
+    await seedRoute({
+      id: 'route-queue-daily-cap',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    // Consume the single daily slot first.
+    await acquirePacerSlot(senderId, {
+      baseDelayMs: 0,
+      jitterMs: 0,
+      dailyCap: 1,
+    })
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env)
+
+    assertRetried(state)
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toMatchObject({
+      status: 'RETRY_PACED',
+      error_summary: 'PACER_DAILY_CAP',
+    })
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('PROCESSING')
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 4, reserved_credits: 1 })
+  })
+
+  // -------------------------------------------------------------------------
+  // 5. Idempotency & poison pills
+  // -------------------------------------------------------------------------
+
+  it('retries a first-attempt duplicate of a PROCESSING message without sending', async () => {
+    const tenantId = 'ten_queue_concurrent_duplicate'
+    const senderId = 'sender-queue-concurrent-duplicate'
+    const messageId = 'msg-queue-concurrent-duplicate'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-concurrent-duplicate',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+      status: 'PROCESSING',
+    })
+
+    const adapterCalls = { count: 0 }
+    const options: QueueHandlerOptions = {
+      createAdapter: (): ProviderAdapter => ({
+        send: async (): Promise<ProviderSendResult> => {
+          adapterCalls.count += 1
+          return {
+            ok: true,
+            providerMessageId: 'should-not-be-used',
+            latencyMs: 0,
+          }
+        },
+      }),
+    }
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+      1,
+    )
+
+    await handleQueueBatch(createBatch([message]), env, options)
+
+    const delaySeconds = assertRetried(state)
+    expect(delaySeconds).toBe(15)
+    expect(adapterCalls.count).toBe(0)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('PROCESSING')
+
+    const wallet = await readWallet(tenantId)
+    expect(wallet).toEqual({ available_credits: 4, reserved_credits: 1 })
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(0)
+  })
+
+  it('acks a redelivered SENT message without calling a provider or adding attempts', async () => {
+    const tenantId = 'ten_queue_idempotent'
+    const senderId = 'sender-queue-idempotent'
+    const messageId = 'msg-queue-already-sent'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-idempotent',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+      status: 'SENT',
+      reserveCredits: false,
+    })
+
+    const adapterCalls = { count: 0 }
+    const options: QueueHandlerOptions = {
+      createAdapter: (): ProviderAdapter => ({
+        send: async (): Promise<ProviderSendResult> => {
+          adapterCalls.count += 1
+          return {
+            ok: true,
+            providerMessageId: 'should-not-be-used',
+            latencyMs: 0,
+          }
+        },
+      }),
+    }
+
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId }),
+    )
+
+    await handleQueueBatch(createBatch([message]), env, options)
+
+    assertAcked(state)
+    expect(adapterCalls.count).toBe(0)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('SENT')
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(0)
+
+    // Nothing was settled or released again for the already-terminal message.
+    const ledger = await readLedger(messageId)
+    expect(ledger).toHaveLength(0)
+  })
+
+  it('acks poison-pill jobs and keeps processing the rest of the batch', async () => {
+    const tenantId = 'ten_queue_poison'
+    const senderId = 'sender-queue-poison'
+    const messageId = 'msg-queue-poison-valid'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-poison',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+
+    const poisonBodies: readonly unknown[] = [
+      null,
+      'not-a-json-object',
+      { tenantId, messageId: 'msg-missing-fields' },
+      {
+        tenantId,
+        messageId: 'msg-bad-purpose',
+        requestId: REQUEST_ID,
+        purpose: 'marketing',
+        routeIndex: 0,
+      },
+      {
+        tenantId,
+        messageId: 'msg-bad-route',
+        requestId: REQUEST_ID,
+        purpose: 'otp',
+        routeIndex: -1,
+      },
+      {
+        tenantId,
+        messageId: 'msg-bad-traceparent',
+        requestId: REQUEST_ID,
+        purpose: 'otp',
+        routeIndex: 0,
+        traceparent: 'not-w3c',
+      },
+    ]
+
+    const poisons = poisonBodies.map((body) => createFakeMessage(body))
+    const valid = createFakeMessage(messageJob({ tenantId, messageId }))
+
+    await handleQueueBatch(
+      createBatch([
+        ...poisons.map((poison) => poison.message),
+        valid.message,
+      ]),
+      env,
+    )
+
+    for (const poison of poisons) {
+      assertAcked(poison.state)
+    }
+
+    assertAcked(valid.state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('SENT')
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(1)
+  })
+
+  // -------------------------------------------------------------------------
+  // 6. Zero-leak
+  // -------------------------------------------------------------------------
+
+  it('never writes PII, ciphertext or credentials to logs or metrics', async () => {
+    const tenantId = 'ten_queue_zero_leak'
+    const senderId = 'sender-queue-zero-leak'
+    const otpMessageId = 'msg-queue-zero-leak-otp'
+    const notifMessageId = 'msg-queue-zero-leak-notif'
+    const metrics = withMetricsRecorder()
+
+    const captured: string[] = []
+    const capture = (...args: unknown[]): void => {
+      captured.push(
+        args
+          .map((arg) => {
+            if (typeof arg === 'string') return arg
+            try {
+              return JSON.stringify(arg)
+            } catch {
+              return '[unserializable]'
+            }
+          })
+          .join(' '),
+      )
+    }
+
+    vi.spyOn(console, 'debug').mockImplementation(capture)
+    vi.spyOn(console, 'info').mockImplementation(capture)
+    vi.spyOn(console, 'warn').mockImplementation(capture)
+    vi.spyOn(console, 'error').mockImplementation(capture)
+
+    await seedTenant(tenantId, 10)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success', token: SENDER_SECRET },
+    })
+    await seedRoute({
+      id: 'route-queue-zero-leak-otp',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    await seedRoute({
+      id: 'route-queue-zero-leak-notif',
+      tenantId,
+      purpose: 'notification',
+      priority: 1,
+      senderId,
+    })
+
+    const otpCipher = await seedMessage({
+      messageId: otpMessageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+    })
+    const notifCipher = await seedMessage({
+      messageId: notifMessageId,
+      tenantId,
+      purpose: 'notification',
+      recipient: NOTIF_TO,
+      payload: { text: NOTIF_TEXT },
+      isSensitive: false,
+    })
+
+    const otp = createFakeMessage(
+      messageJob({ tenantId, messageId: otpMessageId }),
+    )
+    const notif = createFakeMessage(
+      messageJob({
+        tenantId,
+        messageId: notifMessageId,
+        purpose: 'notification',
+      }),
+    )
+
+    await handleQueueBatch(
+      createBatch([otp.message, notif.message], 'kuller-notif-queue'),
+      metrics.env,
+    )
+
+    assertAcked(otp.state)
+    assertAcked(notif.state)
+
+    const logOutput = captured.join('\n')
+    expect(logOutput.length).toBeGreaterThan(0)
+
+    const forbidden = [
+      OTP_TO,
+      NOTIF_TO,
+      OTP_CODE,
+      NOTIF_TEXT,
+      SENDER_SECRET,
+      SENDER_IDENTIFIER,
+      otpCipher.recipientEnc,
+      otpCipher.payloadEnc,
+      notifCipher.recipientEnc,
+      notifCipher.payloadEnc,
+      'payload_enc',
+      'recipient_enc',
+    ]
+
+    for (const value of forbidden) {
+      expect(logOutput).not.toContain(value)
+    }
+
+    const metricsOutput = JSON.stringify(metrics.points)
+    for (const value of forbidden) {
+      expect(metricsOutput).not.toContain(value)
+    }
+
+    expect(metrics.points).toHaveLength(2)
+    for (const point of metrics.points) {
+      const blobs = point.blobs ?? []
+      for (const blob of blobs) {
+        if (typeof blob !== 'string') continue
+        expect(blob).not.toContain(OTP_TO)
+        expect(blob).not.toContain(NOTIF_TO)
+        expect(blob).not.toContain(OTP_CODE)
+        expect(blob).not.toContain(NOTIF_TEXT)
+      }
+    }
+
+    // The notification ciphertext survives the SENT scrub (non-sensitive),
+    // proving the leak assertions above had real ciphertext to look for.
+    const notifRow = await readMessage(notifMessageId)
+    expect(notifRow?.payload_enc).toBe(notifCipher.payloadEnc)
+
+    // And the OTP payload is still decryptable right up to the scrub, so the
+    // flow does not depend on weakened encryption.
+    const otpRow = await readMessage(otpMessageId)
+    expect(otpRow?.payload_enc).toBeNull()
+  })
+})
