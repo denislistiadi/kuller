@@ -1,0 +1,28 @@
+{
+  // Typecheck-only project for everything outside the production declaration
+  // build (`tsconfig.json` / `tsc -b`): tests, test env typings, CLI scripts and
+  // tool configs. Same strict flags as `tsconfig.json` via `extends`; the build
+  // options are switched off so this project never emits files or .tsbuildinfo.
+  // Run with: `npx tsc -p tsconfig.test.json --noEmit`.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+    "incremental": false,
+    "declaration": false,
+    "emitDeclarationOnly": false,
+    "tsBuildInfoFile": null,
+    "outDir": null,
+    "rootDir": ".",
+    "types": ["./worker-configuration.d.ts", "@cloudflare/vitest-pool-workers"]
+  },
+  "include": [
+    "worker-configuration.d.ts",
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "scripts/**/*.ts",
+    "vitest.config.ts",
+    "drizzle.config.ts"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

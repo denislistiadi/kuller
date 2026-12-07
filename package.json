@@ -8,10 +8,13 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "types": "wrangler types",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -b && tsc -p tsconfig.test.json --noEmit",
     "openapi:generate": "tsx scripts/generate-openapi.ts",
     "db:generate": "drizzle-kit generate",
-    "test": "vitest run"
+    "db:migrate:local": "wrangler d1 migrations apply kuller-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply kuller-db --remote",
+    "test": "vitest run",
+    "check": "npm run typecheck && npx vitest run && npx wrangler deploy --dry-run"
   },
   "dependencies": {
     "@hono/zod-openapi": "^1.6.3",
