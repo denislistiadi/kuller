@@ -1,0 +1,2403 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Kuller API",
+    "version": "1.0.0",
+    "description": "WhatsApp OTP & notification orchestrator. Every /v1/* operation requires the X-Api-Key header; /webhooks/* callbacks authenticate with an HMAC signature."
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Api-Key",
+        "description": "Tenant API key (`klr_live_…`). Required on every /v1/* operation."
+      }
+    },
+    "schemas": {
+      "System.Health": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "System.Problem": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "code",
+          "requestId"
+        ]
+      },
+      "Identity.CreateApiKeyResponse": {
+        "type": "object",
+        "properties": {
+          "apiKey": {
+            "$ref": "#/components/schemas/Identity.ApiKey"
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Plaintext API key. Returned only once, at creation time."
+          }
+        },
+        "required": [
+          "apiKey",
+          "key"
+        ]
+      },
+      "Identity.ApiKey": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "prefix": {
+            "type": "string",
+            "minLength": 1
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Identity.Permission"
+            }
+          },
+          "revokedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "prefix",
+          "permissions",
+          "revokedAt",
+          "createdAt"
+        ]
+      },
+      "Identity.Permission": {
+        "type": "string",
+        "enum": [
+          "identity:manage",
+          "channel:read",
+          "channel:write",
+          "ledger:read",
+          "ledger:topup",
+          "message:send",
+          "message:read"
+        ]
+      },
+      "Identity.Problem": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Identity.ProblemFieldError"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "code",
+          "requestId"
+        ]
+      },
+      "Identity.ProblemFieldError": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "message"
+        ]
+      },
+      "Identity.CreateApiKeyRequest": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Identity.Permission"
+            },
+            "minItems": 1,
+            "maxItems": 7
+          }
+        },
+        "required": [
+          "name",
+          "permissions"
+        ]
+      },
+      "Channels.Sender": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "providerType": {
+            "$ref": "#/components/schemas/Channels.ProviderType"
+          },
+          "senderIdentifier": {
+            "type": "string",
+            "minLength": 1
+          },
+          "baseDelayMs": {
+            "type": "integer"
+          },
+          "jitterMs": {
+            "type": "integer"
+          },
+          "dailyCap": {
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Channels.SenderStatus"
+          },
+          "createdAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "providerType",
+          "senderIdentifier",
+          "baseDelayMs",
+          "jitterMs",
+          "dailyCap",
+          "status",
+          "createdAt"
+        ]
+      },
+      "Channels.ProviderType": {
+        "type": "string",
+        "enum": [
+          "mock_wa",
+          "fonnte",
+          "waba",
+          "email_webhook"
+        ]
+      },
+      "Channels.SenderStatus": {
+        "type": "string",
+        "enum": [
+          "active",
+          "cooling_down",
+          "disabled"
+        ]
+      },
+      "Channels.Problem": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Channels.ProblemFieldError"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "code",
+          "requestId"
+        ]
+      },
+      "Channels.ProblemFieldError": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "message"
+        ]
+      },
+      "Channels.CreateSenderRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              },
+              "senderIdentifier": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Phone number, email address or provider-specific identity."
+              },
+              "baseDelayMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 3000,
+                "description": "Minimum spacing between sends for this sender."
+              },
+              "jitterMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 4000,
+                "description": "Random extra spacing added on top of baseDelayMs."
+              },
+              "dailyCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "default": 100,
+                "description": "Maximum sends per WIB day."
+              },
+              "providerType": {
+                "type": "string",
+                "enum": [
+                  "mock_wa"
+                ]
+              },
+              "credentials": {
+                "type": "object",
+                "properties": {
+                  "simulate": {
+                    "type": "string",
+                    "enum": [
+                      "success",
+                      "failure",
+                      "rate_limit",
+                      "timeout"
+                    ],
+                    "description": "Deterministic mock outcome used by tests and local flows."
+                  }
+                },
+                "default": {},
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "senderIdentifier",
+              "providerType"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              },
+              "senderIdentifier": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Phone number, email address or provider-specific identity."
+              },
+              "baseDelayMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 3000,
+                "description": "Minimum spacing between sends for this sender."
+              },
+              "jitterMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 4000,
+                "description": "Random extra spacing added on top of baseDelayMs."
+              },
+              "dailyCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "default": 100,
+                "description": "Maximum sends per WIB day."
+              },
+              "providerType": {
+                "type": "string",
+                "enum": [
+                  "fonnte"
+                ]
+              },
+              "credentials": {
+                "type": "object",
+                "properties": {
+                  "token": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "Fonnte device token sent as the Authorization header."
+                  }
+                },
+                "required": [
+                  "token"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "senderIdentifier",
+              "providerType",
+              "credentials"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              },
+              "senderIdentifier": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Phone number, email address or provider-specific identity."
+              },
+              "baseDelayMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 3000,
+                "description": "Minimum spacing between sends for this sender."
+              },
+              "jitterMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 4000,
+                "description": "Random extra spacing added on top of baseDelayMs."
+              },
+              "dailyCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "default": 100,
+                "description": "Maximum sends per WIB day."
+              },
+              "providerType": {
+                "type": "string",
+                "enum": [
+                  "email_webhook"
+                ]
+              },
+              "credentials": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048,
+                    "description": "Public HTTPS receiver for the JSON email payload."
+                  },
+                  "bearerToken": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "Optional bearer token forwarded to the receiver."
+                  }
+                },
+                "required": [
+                  "url"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "senderIdentifier",
+              "providerType",
+              "credentials"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              },
+              "senderIdentifier": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Phone number, email address or provider-specific identity."
+              },
+              "baseDelayMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 3000,
+                "description": "Minimum spacing between sends for this sender."
+              },
+              "jitterMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 4000,
+                "description": "Random extra spacing added on top of baseDelayMs."
+              },
+              "dailyCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "default": 100,
+                "description": "Maximum sends per WIB day."
+              },
+              "providerType": {
+                "type": "string",
+                "enum": [
+                  "waba"
+                ]
+              },
+              "credentials": {
+                "type": "object",
+                "additionalProperties": {},
+                "default": {}
+              }
+            },
+            "required": [
+              "name",
+              "senderIdentifier",
+              "providerType"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "Channels.ListSendersResponse": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Channels.Sender"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "Channels.ReplaceRoutesResponse": {
+        "type": "object",
+        "properties": {
+          "purpose": {
+            "$ref": "#/components/schemas/Channels.ChannelPurpose"
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Channels.ChannelRoute"
+            }
+          }
+        },
+        "required": [
+          "purpose",
+          "routes"
+        ]
+      },
+      "Channels.ChannelPurpose": {
+        "type": "string",
+        "enum": [
+          "otp",
+          "notification"
+        ]
+      },
+      "Channels.ChannelRoute": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/Channels.ChannelPurpose"
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "senderId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "purpose",
+          "priority",
+          "senderId",
+          "enabled"
+        ]
+      },
+      "Channels.ReplaceRoutesRequest": {
+        "type": "object",
+        "properties": {
+          "purpose": {
+            "$ref": "#/components/schemas/Channels.ChannelPurpose"
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "senderId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "enabled": {
+                  "type": "boolean",
+                  "default": true
+                }
+              },
+              "required": [
+                "senderId"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 50
+          }
+        },
+        "required": [
+          "purpose",
+          "routes"
+        ],
+        "additionalProperties": false
+      },
+      "Ledger.WalletBalance": {
+        "type": "object",
+        "properties": {
+          "availableCredits": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "reservedCredits": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "availableCredits",
+          "reservedCredits"
+        ]
+      },
+      "Ledger.Problem": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Ledger.ProblemFieldError"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "code",
+          "requestId"
+        ]
+      },
+      "Ledger.ProblemFieldError": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "message"
+        ]
+      },
+      "Ledger.TopUpResponse": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/Ledger.LedgerEntry"
+          },
+          "balance": {
+            "$ref": "#/components/schemas/Ledger.WalletBalance"
+          }
+        },
+        "required": [
+          "entry",
+          "balance"
+        ]
+      },
+      "Ledger.LedgerEntry": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "messageId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          },
+          "entryType": {
+            "$ref": "#/components/schemas/Ledger.EntryType"
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "balanceAfter": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "createdAt": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "messageId",
+          "entryType",
+          "amount",
+          "balanceAfter",
+          "createdAt"
+        ]
+      },
+      "Ledger.EntryType": {
+        "type": "string",
+        "enum": [
+          "TOPUP",
+          "RESERVE",
+          "SETTLE",
+          "RELEASE"
+        ]
+      },
+      "Ledger.TopUpRequest": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000000,
+            "description": "Credits to add to the tenant wallet."
+          }
+        },
+        "required": [
+          "amount"
+        ],
+        "additionalProperties": false
+      },
+      "Ledger.ListEntriesResponse": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Ledger.LedgerEntry"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "Dispatch.MessageAcceptedResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "status": {
+            "$ref": "#/components/schemas/Dispatch.MessageStatus"
+          },
+          "recipientMasked": {
+            "type": "string",
+            "minLength": 1
+          },
+          "createdAt": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "recipientMasked",
+          "createdAt"
+        ]
+      },
+      "Dispatch.MessageStatus": {
+        "type": "string",
+        "enum": [
+          "QUEUED",
+          "PROCESSING",
+          "SENT",
+          "DELIVERED",
+          "FAILED"
+        ]
+      },
+      "Dispatch.Problem": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Dispatch.ProblemFieldError"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "code",
+          "requestId"
+        ]
+      },
+      "Dispatch.ProblemFieldError": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "message"
+        ]
+      },
+      "Dispatch.SendOtpRequest": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string",
+            "pattern": "^\\+628[1-9][0-9]{7,11}$",
+            "description": "Recipient WhatsApp number in +628… E.164 format."
+          },
+          "code": {
+            "type": "string",
+            "pattern": "^[0-9]{4,8}$",
+            "description": "One-time code delivered to the recipient. Never logged or returned."
+          },
+          "ttlSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 300,
+            "default": 300,
+            "description": "Lifetime of the OTP in seconds (maximum 300)."
+          }
+        },
+        "required": [
+          "to",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "Dispatch.SendMessageRequest": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string",
+            "pattern": "^\\+628[1-9][0-9]{7,11}$",
+            "description": "Recipient WhatsApp number in +628… E.164 format."
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Notification body. Provide exactly one of text/message."
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Alias for text. Provide exactly one of text/message."
+          }
+        },
+        "required": [
+          "to"
+        ],
+        "additionalProperties": false
+      },
+      "Dispatch.MessageStatusResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/Dispatch.MessagePurpose"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Dispatch.MessageStatus"
+          },
+          "recipientMasked": {
+            "type": "string",
+            "minLength": 1
+          },
+          "providerMessageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "costCredits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failureCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "updatedAt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attempts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Dispatch.DeliveryAttempt"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "purpose",
+          "status",
+          "recipientMasked",
+          "providerMessageId",
+          "costCredits",
+          "failureCode",
+          "createdAt",
+          "updatedAt",
+          "attempts"
+        ]
+      },
+      "Dispatch.MessagePurpose": {
+        "type": "string",
+        "enum": [
+          "otp",
+          "notification"
+        ]
+      },
+      "Dispatch.DeliveryAttempt": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attemptNo": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "senderId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "providerType": {
+            "$ref": "#/components/schemas/Dispatch.ProviderType"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Dispatch.DeliveryAttemptStatus"
+          },
+          "latencyMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "errorSummary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "attemptNo",
+          "senderId",
+          "providerType",
+          "status",
+          "latencyMs",
+          "errorSummary",
+          "createdAt"
+        ]
+      },
+      "Dispatch.ProviderType": {
+        "type": "string",
+        "enum": [
+          "mock_wa",
+          "fonnte",
+          "waba",
+          "email_webhook"
+        ]
+      },
+      "Dispatch.DeliveryAttemptStatus": {
+        "type": "string",
+        "enum": [
+          "SUCCESS",
+          "RETRY_PACED",
+          "FAILED_PROVIDER",
+          "TIMEOUT"
+        ]
+      },
+      "Webhooks.InboundAckResponse": {
+        "type": "object",
+        "properties": {
+          "received": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "messageId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "received",
+          "duplicate",
+          "messageId",
+          "status"
+        ]
+      },
+      "Webhooks.Problem": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Webhooks.ProblemFieldError"
+            }
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "instance",
+          "code",
+          "requestId"
+        ]
+      },
+      "Webhooks.ProblemFieldError": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "message"
+        ]
+      }
+    },
+    "parameters": {}
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Liveness probe",
+        "description": "Public liveness probe. No authentication, no database access and no binding calls besides the global IP rate limit.",
+        "responses": {
+          "200": {
+            "description": "The worker is serving requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/System.Health"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/System.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/identity/api-keys": {
+      "post": {
+        "tags": [
+          "Identity"
+        ],
+        "summary": "Create an API key",
+        "description": "Creates an API key for the authenticated tenant. The plaintext key is returned only once.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Identity.CreateApiKeyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "API key created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.CreateApiKeyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the identity:manage permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request body failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/identity/api-keys/{id}": {
+      "delete": {
+        "tags": [
+          "Identity"
+        ],
+        "summary": "Revoke an API key",
+        "description": "Revokes an API key owned by the authenticated tenant. Keys of other tenants are reported as not found.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "API key revoked (idempotent)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.ApiKey"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the identity:manage permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The API key does not exist for this tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The path parameters failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/channels/senders": {
+      "post": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Register a sender",
+        "description": "Registers a sender for the authenticated tenant and encrypts its provider credentials at rest. Credentials are never returned by any endpoint.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Channels.CreateSenderRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Sender registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Sender"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the channel:write permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request body failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "List senders",
+        "description": "Lists senders owned by the authenticated tenant with cursor pagination. Credentials are never included in the response.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "required": false,
+            "name": "cursor",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A cursor page of senders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.ListSendersResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the channel:read permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The query parameters failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/channels/routes": {
+      "put": {
+        "tags": [
+          "Channels"
+        ],
+        "summary": "Replace the failover route order",
+        "description": "Atomically replaces the failover order for one purpose. Array order is priority order (index 0 = primary). Every referenced sender must belong to the authenticated tenant; foreign senders are reported as not found.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Channels.ReplaceRoutesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Routes replaced",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.ReplaceRoutesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the channel:write permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "One or more referenced senders do not exist for this tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request body failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Channels.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/balance": {
+      "get": {
+        "tags": [
+          "Ledger"
+        ],
+        "summary": "Get the tenant wallet balance",
+        "description": "Returns the available and reserved credit balances for the authenticated tenant. A tenant that has never been topped up reports a zero balance.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current wallet balance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.WalletBalance"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the ledger:read permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/topup": {
+      "post": {
+        "tags": [
+          "Ledger"
+        ],
+        "summary": "Top up the tenant wallet",
+        "description": "Atomically adds credits to the tenant wallet, appends a TOPUP ledger entry and writes an audit log row. A wallet is created on the first top-up.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Client-supplied idempotency key. Required by the API contract."
+            },
+            "required": true,
+            "description": "Client-supplied idempotency key. Required by the API contract.",
+            "name": "idempotency-key",
+            "in": "header"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Ledger.TopUpRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Credits added and the ledger/audit rows written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.TopUpResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the ledger:topup permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The top-up conflicted with an existing record",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The Idempotency-Key header or request body failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/entries": {
+      "get": {
+        "tags": [
+          "Ledger"
+        ],
+        "summary": "List credit mutations",
+        "description": "Lists append-only credit mutations for the authenticated tenant with deterministic cursor pagination (`created_at DESC, id DESC`).",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "required": false,
+            "name": "cursor",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A cursor page of ledger entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.ListEntriesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the ledger:read permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The query parameters or pagination cursor failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ledger.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/otp/send": {
+      "post": {
+        "tags": [
+          "Dispatch"
+        ],
+        "summary": "Send a WhatsApp OTP",
+        "description": "Validates an Indonesian WhatsApp recipient, reserves one credit, stores the recipient and OTP encrypted with AES-256-GCM and enqueues a ciphertext-free OTP job. Replaying the same Idempotency-Key with the same body returns the original response.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "required": true,
+            "name": "idempotency-key",
+            "in": "header"
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "name": "traceparent",
+            "in": "header"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dispatch.SendOtpRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "OTP accepted for asynchronous delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.MessageAcceptedResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "The tenant has insufficient available credits",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the message:send permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was already used with a different request payload",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The Idempotency-Key header or request body failed validation, or no active OTP route exists",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/messages/send": {
+      "post": {
+        "tags": [
+          "Dispatch"
+        ],
+        "summary": "Send a notification",
+        "description": "Validates an Indonesian WhatsApp recipient, reserves one credit, stores the recipient and notification text encrypted with AES-256-GCM and enqueues a ciphertext-free notification job. Replaying the same Idempotency-Key with the same body returns the original response.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "required": true,
+            "name": "idempotency-key",
+            "in": "header"
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "name": "traceparent",
+            "in": "header"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dispatch.SendMessageRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Notification accepted for asynchronous delivery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.MessageAcceptedResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "The tenant has insufficient available credits",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the message:send permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was already used with a different request payload",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The Idempotency-Key header or request body failed validation, or no active notification route exists",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/messages/{id}": {
+      "get": {
+        "tags": [
+          "Dispatch"
+        ],
+        "summary": "Get a message and its delivery attempts",
+        "description": "Returns a tenant-owned message with its masked recipient and delivery attempts. Ciphertext, recipient hashes and OTP plaintext are never returned. Messages of other tenants are reported as not found.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Message status and delivery attempts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.MessageStatusResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or revoked API key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the message:read permission",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The message does not exist for this tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The message id failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dispatch.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/webhooks/inbound/{provider}": {
+      "post": {
+        "tags": [
+          "Webhooks"
+        ],
+        "summary": "Receive an inbound provider delivery callback",
+        "description": "Public provider callback authenticated by HMAC-SHA256 over the raw request body. The X-Signature-256 header accepts either 64 hex characters or sha256=<64 hex>. A missing or invalid signature, an unknown provider message id, or a tenant without a webhook secret all return 401 INVALID_SIGNATURE. Duplicate (provider, event) ids are acknowledged idempotently with duplicate=true.",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "mock_wa",
+                "fonnte",
+                "waba",
+                "email_webhook"
+              ],
+              "description": "Provider identifier that signed the callback."
+            },
+            "required": true,
+            "description": "Provider identifier that signed the callback.",
+            "name": "provider",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Required HMAC-SHA256 of the raw body, either 64 lowercase/uppercase hex characters or sha256=<64 hex>. Missing or invalid values are rejected with 401 INVALID_SIGNATURE."
+            },
+            "required": false,
+            "description": "Required HMAC-SHA256 of the raw body, either 64 lowercase/uppercase hex characters or sha256=<64 hex>. Missing or invalid values are rejected with 401 INVALID_SIGNATURE.",
+            "name": "x-signature-256",
+            "in": "header"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Callback verified and processed (or acknowledged as duplicate)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Webhooks.InboundAckResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid HMAC signature, unknown provider message id, or tenant without a webhook secret",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Webhooks.Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The provider message id is ambiguous or a database constraint conflicts",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Webhooks.Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The provider path parameter or the webhook JSON payload failed validation",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Webhooks.Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Webhooks.Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Webhooks.Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {}
+}

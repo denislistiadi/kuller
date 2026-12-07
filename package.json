@@ -9,6 +9,7 @@
     "deploy": "wrangler deploy",
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
+    "openapi:generate": "tsx scripts/generate-openapi.ts",
     "db:generate": "drizzle-kit generate",
     "test": "vitest run"
   },
@@ -21,6 +22,7 @@
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.12.21",
     "drizzle-kit": "^0.31.11",
+    "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vitest": "3.2.7",
     "wrangler": "^4.170.0"
