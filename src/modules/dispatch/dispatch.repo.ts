@@ -380,19 +380,24 @@ function assertValidEnum<T extends string>(
 }
 
 /**
- * Legal source states for a terminal transition:
+ * Legal source states for a terminal transition on the queue/compensation
+ * path (`markTerminalAndScrubSensitive`):
  * - `DELIVERED` may follow `QUEUED` / `PROCESSING` / `SENT`.
- * - `FAILED` may also follow `SENT`.
+ * - `FAILED` may only follow an active message (`QUEUED` / `PROCESSING`). A
+ *   `SENT` message is never failed here, so a consumer that lost a race can
+ *   never overwrite another consumer's successful `SENT` write.
  * - `SENT` may only follow an active message, never another terminal state.
- * In particular `FAILED -> SENT/DELIVERED` and `DELIVERED -> *` stay illegal.
+ * In particular `SENT -> FAILED`, `FAILED -> SENT/DELIVERED` and
+ * `DELIVERED -> *` are illegal on this path.
  *
- * Provider callbacks must NOT use this path: they go through
- * `applyDeliveryCallback`, which only accepts `SENT` as the source state.
+ * Provider callbacks must NOT use this path: `SENT -> DELIVERED | FAILED` is
+ * owned exclusively by `applyDeliveryCallback`, which only accepts `SENT` as
+ * the source state.
  */
 function terminalTransitionSources(
   status: TerminalMessageStatus,
 ): readonly MessageStatus[] {
-  if (status === 'DELIVERED' || status === 'FAILED') {
+  if (status === 'DELIVERED') {
     return ['QUEUED', 'PROCESSING', 'SENT']
   }
 

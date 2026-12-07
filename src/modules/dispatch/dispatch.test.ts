@@ -2597,7 +2597,7 @@ describe('Dispatch HTTP & D1 integration', () => {
     expect((await selectMessage(sentBody.id))?.status).toBe('PROCESSING')
   })
 
-  it('allows SENT -> FAILED but never terminal downgrades', async () => {
+  it('rejects SENT -> FAILED on the queue path (callback-only) and never downgrades terminal states', async () => {
     const repo = new D1DispatchRepo(drizzle(env.DB))
     const sentResponse = await testApp.request(
       '/v1/otp/send',
@@ -2628,12 +2628,30 @@ describe('Dispatch HTTP & D1 integration', () => {
       payload_enc: null,
     })
 
-    // Provider delivery failure after SENT is the legal T16 probe.
-    const failed = await repo.markTerminalAndScrubSensitive(
+    // The queue/compensation path can no longer fail a SENT message: a
+    // consumer that lost a race must never overwrite a successful send.
+    await expect(
+      repo.markTerminalAndScrubSensitive(
+        TENANT_A,
+        sentBody.id,
+        'FAILED',
+        null,
+        'LATE_QUEUE_FAILURE',
+      ),
+    ).resolves.toBeNull()
+    expect(await selectMessage(sentBody.id)).toMatchObject({
+      status: 'SENT',
+      provider_message_id: 'provider-sent-1',
+      failure_code: null,
+      recipient_enc: null,
+      payload_enc: null,
+    })
+
+    // A provider delivery failure after SENT goes through the callback port.
+    const failed = await repo.applyDeliveryCallback(
       TENANT_A,
       sentBody.id,
       'FAILED',
-      null,
       'PROVIDER_DELIVERY_FAILED',
     )
     expect(failed).toMatchObject({
