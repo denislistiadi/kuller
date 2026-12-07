@@ -17,9 +17,16 @@
  *   attempt is recorded as `RETRY_PACED` and the message is retried with the
  *   pacer's `retryAfterSec`. Other active routes are NOT tried in that case;
  *   the message keeps its reservation and is redelivered later.
+ * - Retry exhaustion: no dead-letter queue is configured, so a `retry()` on
+ *   the last delivery allowed by `max_retries` would silently drop the
+ *   message while it is still `PROCESSING` with credits reserved. On that last
+ *   attempt a pacer denial (`PACER_EXHAUSTED`) or an unavailable pacer
+ *   (`PACER_UNAVAILABLE`) finalizes the message as `FAILED` instead (scrub +
+ *   release + ack).
  * - Provider failures and timeouts fail over to the next active route in the
- *   same invocation. When every route has failed, the message is terminal
- *   `FAILED` and the reservation is released.
+ *   same invocation (inline failover keeps OTP latency low). When every route
+ *   has failed, the message is terminal `FAILED` and the reservation is
+ *   released.
  * - Right before `adapter.send()` the active-sender write doubles as a status
  *   guard: if the message became terminal meanwhile, nothing is sent.
  *
@@ -77,10 +84,23 @@ const CONCURRENT_DUPLICATE_RETRY_SECONDS = 15
 const UNEXPECTED_FAILURE_RETRY_SECONDS = 5
 const QUEUE_CONSUMER_PRINCIPAL_API_KEY_ID = 'queue-consumer'
 
+/**
+ * Total deliveries per message = `max_retries + 1`, mirroring the consumer
+ * config in `wrangler.jsonc` (`kuller-otp-queue`: 3, `kuller-notif-queue`: 5).
+ * Keep these in sync when `max_retries` changes.
+ */
+const OTP_QUEUE_NAME = 'kuller-otp-queue'
+const NOTIF_QUEUE_NAME = 'kuller-notif-queue'
+const OTP_QUEUE_MAX_ATTEMPTS = 4
+const NOTIF_QUEUE_MAX_ATTEMPTS = 6
+/** Unknown queue names (preview/staging) use the stricter OTP budget. */
+const DEFAULT_QUEUE_MAX_ATTEMPTS = 4
+
 const FAILURE_PAYLOAD_UNAVAILABLE = 'PAYLOAD_UNAVAILABLE'
 const FAILURE_DECRYPT = 'DECRYPT_FAILED'
 const FAILURE_NO_ACTIVE_CHANNEL = 'NO_ACTIVE_CHANNEL'
 const FAILURE_PACER_UNAVAILABLE = 'PACER_UNAVAILABLE'
+const FAILURE_PACER_EXHAUSTED = 'PACER_EXHAUSTED'
 const FAILURE_ALL_ROUTES_FAILED = 'ALL_ROUTES_FAILED'
 
 /** W3C Trace Context `traceparent` (version-traceid-parentid-flags). */
@@ -203,6 +223,21 @@ function encodeJson(value: unknown): string {
   // Every caller passes an object literal, so this is a programmer guard.
   if (encoded === undefined) throw new TypeError('Value is not JSON serializable')
   return encoded
+}
+
+/**
+ * Delivery budget for a queue. A `switch` (not an object lookup) so names such
+ * as `constructor` can never resolve to an inherited property.
+ */
+function maxAttemptsForQueue(queueName: string): number {
+  switch (queueName) {
+    case OTP_QUEUE_NAME:
+      return OTP_QUEUE_MAX_ATTEMPTS
+    case NOTIF_QUEUE_NAME:
+      return NOTIF_QUEUE_MAX_ATTEMPTS
+    default:
+      return DEFAULT_QUEUE_MAX_ATTEMPTS
+  }
 }
 
 function clampRetryDelaySeconds(retryAfterSec: number): number {
@@ -592,12 +627,16 @@ async function orchestrateMessage(
   job: QueueJob,
   log: Logger,
   options: ResolvedOptions,
+  maxAttempts: number,
 ): Promise<QueueDisposition> {
   const resolved = await resolveProcessingPayload(message, services, job, log)
   if (isQueueDisposition(resolved)) return resolved
 
   const payload = resolved
   const previousAttempts = await countPreviousAttempts(services, job, log)
+  // A `retry()` on this delivery would exceed `max_retries` and, without a
+  // DLQ, drop the message while it is still `PROCESSING` with credits held.
+  const isLastDelivery = message.attempts >= maxAttempts
 
   if (payload.recipientEnc === null || payload.payloadEnc === null) {
     log.error('queue.message.payload_unavailable', {
@@ -694,11 +733,30 @@ async function orchestrateMessage(
 
     if (decision.status === 'unavailable') {
       // No provider call happened, so the reservation is untouched. Retrying
-      // the message is safe and bounded by the queue's `max_retries`.
+      // the message is safe while the queue still has deliveries left.
       log.error('queue.pacer.unavailable', {
         sender_id: route.senderId,
         error_code: FAILURE_PACER_UNAVAILABLE,
+        attempt: message.attempts,
+        max_attempts: maxAttempts,
       })
+
+      if (isLastDelivery) {
+        return finalizeFailedMessage({
+          env,
+          services,
+          job,
+          purpose: payload.purpose,
+          log,
+          costCredits: payload.costCredits,
+          failureCode: FAILURE_PACER_UNAVAILABLE,
+          senderId: lastSenderId,
+          providerType: lastProviderType ?? 'unknown',
+          attemptCount: recordedAttempts,
+          latencyMs: elapsedMs(startedAtMs, options.nowMs()),
+        })
+      }
+
       return {
         action: 'retry',
         delaySeconds: UNEXPECTED_FAILURE_RETRY_SECONDS,
@@ -727,7 +785,25 @@ async function orchestrateMessage(
         reason: decision.reason,
         retry_after_sec: decision.retryAfterSec,
         attempt_no: attemptNo,
+        attempt: message.attempts,
+        max_attempts: maxAttempts,
       })
+
+      if (isLastDelivery) {
+        return finalizeFailedMessage({
+          env,
+          services,
+          job,
+          purpose: payload.purpose,
+          log,
+          costCredits: payload.costCredits,
+          failureCode: FAILURE_PACER_EXHAUSTED,
+          senderId: lastSenderId,
+          providerType: lastProviderType ?? 'unknown',
+          attemptCount: recordedAttempts + 1,
+          latencyMs,
+        })
+      }
 
       // PRD §5.2 step 4: a pacing denial ends this delivery with a queue retry.
       return {
@@ -922,6 +998,7 @@ async function processMessage(
       job,
       log,
       options,
+      maxAttemptsForQueue(queueName),
     )
   } catch (error) {
     log.error('queue.message.unhandled_error', {

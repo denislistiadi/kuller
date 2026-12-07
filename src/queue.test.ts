@@ -534,6 +534,10 @@ function withPacerAcquireInterceptor(
   return { ...baseEnv, SENDER_PACER: namespace }
 }
 
+/** The pacer is down: the consumer receives a 5xx and never reaches the DO. */
+const pacerOutage: PacerAcquireInterceptor = async () =>
+  new Response('pacer unavailable', { status: 503 })
+
 // ---------------------------------------------------------------------------
 // Structured log capture
 // ---------------------------------------------------------------------------
@@ -1571,7 +1575,9 @@ describe('queue consumer (T15)', () => {
 
     await handleQueueBatch(createBatch([message]), env)
 
-    assertRetried(state)
+    // PRD §5.3: DAILY_CAP asks for exactly 3600 s, which is also the clamp cap.
+    const delaySeconds = assertRetried(state)
+    expect(delaySeconds).toBe(3600)
 
     const attempts = await readAttempts(messageId)
     expect(attempts).toHaveLength(1)
@@ -2081,6 +2087,309 @@ describe('queue consumer (T15)', () => {
       expect(findLog(logs, 'queue.message.terminal_race_lost')?.fields).toMatchObject({
         target_status: targetStatus,
       })
+    },
+  )
+
+  // -------------------------------------------------------------------------
+  // 8. Retry exhaustion
+  // -------------------------------------------------------------------------
+
+  it('fails an OTP with PACER_EXHAUSTED when DAILY_CAP denies its 4th (last) delivery', async () => {
+    const tenantId = 'ten_queue_exhausted_cap'
+    const senderId = 'sender-queue-exhausted-cap'
+    const messageId = 'msg-queue-exhausted-cap'
+    const metrics = withMetricsRecorder()
+    const logs = captureStructuredLogs()
+    const adapterCalls = { count: 0 }
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+      dailyCap: 1,
+    })
+    await seedRoute({
+      id: 'route-queue-exhausted-cap',
+      tenantId,
+      purpose: 'otp',
+      priority: 1,
+      senderId,
+    })
+    // Earlier deliveries already claimed the message.
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'otp',
+      recipient: OTP_TO,
+      payload: { code: OTP_CODE, ttlSeconds: 300 },
+      isSensitive: true,
+      status: 'PROCESSING',
+    })
+    await acquirePacerSlot(senderId, {
+      baseDelayMs: 0,
+      jitterMs: 0,
+      dailyCap: 1,
+    })
+
+    const job = messageJob({ tenantId, messageId })
+
+    // Boundary: the 3rd delivery still has a retry left (max_retries = 3).
+    const third = createFakeMessage(job, 3)
+    await handleQueueBatch(
+      createBatch([third.message], 'kuller-otp-queue'),
+      metrics.env,
+      countingAdapterOptions(adapterCalls),
+    )
+    expect(assertRetried(third.state)).toBe(3600)
+    expect((await readMessage(messageId))?.status).toBe('PROCESSING')
+    expect(await readWallet(tenantId)).toEqual({
+      available_credits: 4,
+      reserved_credits: 1,
+    })
+
+    // The 4th delivery is the last: a retry would be dropped without a DLQ.
+    const fourth = createFakeMessage(job, 4)
+    await handleQueueBatch(
+      createBatch([fourth.message], 'kuller-otp-queue'),
+      metrics.env,
+      countingAdapterOptions(adapterCalls),
+    )
+
+    assertAcked(fourth.state)
+    expect(adapterCalls.count).toBe(0)
+
+    const stored = await readMessage(messageId)
+    expect(stored).toMatchObject({
+      status: 'FAILED',
+      failure_code: 'PACER_EXHAUSTED',
+      payload_enc: null,
+      recipient_enc: null,
+    })
+
+    expect(await readWallet(tenantId)).toEqual({
+      available_credits: 5,
+      reserved_credits: 0,
+    })
+    expect((await readLedger(messageId)).map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+      'RELEASE',
+    ])
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts).toHaveLength(2)
+    for (const attempt of attempts) {
+      expect(attempt).toMatchObject({
+        status: 'RETRY_PACED',
+        error_summary: 'PACER_DAILY_CAP',
+      })
+    }
+
+    expect(metrics.points).toHaveLength(1)
+    expect(metrics.points[0]?.blobs).toEqual([
+      tenantId,
+      'otp',
+      'unknown',
+      'FAILED',
+    ])
+
+    expect(findLog(logs, 'queue.message.failed')?.fields).toMatchObject({
+      failure_code: 'PACER_EXHAUSTED',
+      attempt_count: 2,
+    })
+  })
+
+  it('retries a PACING-denied notification through its 5th delivery and fails it on the 6th', async () => {
+    const tenantId = 'ten_queue_exhausted_pacing'
+    const senderId = 'sender-queue-exhausted-pacing'
+    const messageId = 'msg-queue-exhausted-pacing'
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-exhausted-pacing',
+      tenantId,
+      purpose: 'notification',
+      priority: 1,
+      senderId,
+    })
+    const ciphered = await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'notification',
+      recipient: NOTIF_TO,
+      payload: { text: NOTIF_TEXT },
+      isSensitive: false,
+      status: 'PROCESSING',
+    })
+    // Occupy the pacer for a minute so every acquire below is PACING.
+    await acquirePacerSlot(senderId, {
+      baseDelayMs: 60_000,
+      jitterMs: 0,
+      dailyCap: 100,
+    })
+
+    const job = messageJob({ tenantId, messageId, purpose: 'notification' })
+
+    // `kuller-notif-queue` has max_retries = 5, so the 5th delivery retries.
+    const fifth = createFakeMessage(job, 5)
+    await handleQueueBatch(createBatch([fifth.message], 'kuller-notif-queue'), env)
+    const delaySeconds = assertRetried(fifth.state)
+    expect(delaySeconds).toBeLessThanOrEqual(60)
+    expect((await readMessage(messageId))?.status).toBe('PROCESSING')
+
+    const sixth = createFakeMessage(job, 6)
+    await handleQueueBatch(createBatch([sixth.message], 'kuller-notif-queue'), env)
+
+    assertAcked(sixth.state)
+
+    const stored = await readMessage(messageId)
+    expect(stored?.status).toBe('FAILED')
+    expect(stored?.failure_code).toBe('PACER_EXHAUSTED')
+    // Non-sensitive ciphertext is kept, exactly like every other FAILED path.
+    expect(stored?.payload_enc).toBe(ciphered.payloadEnc)
+    expect(stored?.recipient_enc).toBe(ciphered.recipientEnc)
+
+    expect(await readWallet(tenantId)).toEqual({
+      available_credits: 5,
+      reserved_credits: 0,
+    })
+    expect((await readLedger(messageId)).map((entry) => entry.entry_type)).toEqual([
+      'RESERVE',
+      'RELEASE',
+    ])
+
+    const attempts = await readAttempts(messageId)
+    expect(attempts.map((attempt) => attempt.error_summary)).toEqual([
+      'PACER_PACING',
+      'PACER_PACING',
+    ])
+  })
+
+  // -------------------------------------------------------------------------
+  // 9. Pacer unavailable
+  // -------------------------------------------------------------------------
+
+  it('retries in 5 s without touching credits while the pacer is unavailable and deliveries remain', async () => {
+    const tenantId = 'ten_queue_pacer_unavailable'
+    const senderId = 'sender-queue-pacer-unavailable'
+    const messageId = 'msg-queue-pacer-unavailable'
+    const logs = captureStructuredLogs()
+    const adapterCalls = { count: 0 }
+
+    await seedTenant(tenantId, 5)
+    await seedSender({
+      id: senderId,
+      tenantId,
+      credentials: { simulate: 'success' },
+    })
+    await seedRoute({
+      id: 'route-queue-pacer-unavailable',
+      tenantId,
+      purpose: 'notification',
+      priority: 1,
+      senderId,
+    })
+    await seedMessage({
+      messageId,
+      tenantId,
+      purpose: 'notification',
+      recipient: NOTIF_TO,
+      payload: { text: NOTIF_TEXT },
+      isSensitive: false,
+      status: 'PROCESSING',
+    })
+
+    // 4th delivery: final for the OTP queue, but the notif queue allows 6.
+    const { message, state } = createFakeMessage(
+      messageJob({ tenantId, messageId, purpose: 'notification' }),
+      4,
+    )
+
+    await handleQueueBatch(
+      createBatch([message], 'kuller-notif-queue'),
+      withPacerAcquireInterceptor(env, pacerOutage),
+      countingAdapterOptions(adapterCalls),
+    )
+
+    expect(assertRetried(state)).toBe(5)
+    expect(adapterCalls.count).toBe(0)
+    expect((await readMessage(messageId))?.status).toBe('PROCESSING')
+    expect(await readWallet(tenantId)).toEqual({
+      available_credits: 4,
+      reserved_credits: 1,
+    })
+    expect(await readAttempts(messageId)).toHaveLength(0)
+    expect(findLog(logs, 'queue.pacer.unavailable')?.fields).toMatchObject({
+      sender_id: senderId,
+      error_code: 'PACER_UNAVAILABLE',
+      attempt: 4,
+      max_attempts: 6,
+    })
+  })
+
+  it.each(['kuller-otp-queue', 'kuller-preview-queue'])(
+    'fails with PACER_UNAVAILABLE on the last delivery of %s (budget 4)',
+    async (queueName) => {
+      const suffix = queueName.replace(/[^a-z]/g, '-')
+      const tenantId = `ten_queue_pacer_down_${suffix}`
+      const senderId = `sender-queue-pacer-down-${suffix}`
+      const messageId = `msg-queue-pacer-down-${suffix}`
+      const adapterCalls = { count: 0 }
+
+      await seedTenant(tenantId, 5)
+      await seedSender({
+        id: senderId,
+        tenantId,
+        credentials: { simulate: 'success' },
+      })
+      await seedRoute({
+        id: `route-queue-pacer-down-${suffix}`,
+        tenantId,
+        purpose: 'otp',
+        priority: 1,
+        senderId,
+      })
+      await seedMessage({
+        messageId,
+        tenantId,
+        purpose: 'otp',
+        recipient: OTP_TO,
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+        status: 'PROCESSING',
+      })
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+        4,
+      )
+
+      await handleQueueBatch(
+        createBatch([message], queueName),
+        withPacerAcquireInterceptor(env, pacerOutage),
+        countingAdapterOptions(adapterCalls),
+      )
+
+      assertAcked(state)
+      expect(adapterCalls.count).toBe(0)
+      expect(await readMessage(messageId)).toMatchObject({
+        status: 'FAILED',
+        failure_code: 'PACER_UNAVAILABLE',
+        payload_enc: null,
+        recipient_enc: null,
+      })
+      expect(await readWallet(tenantId)).toEqual({
+        available_credits: 5,
+        reserved_credits: 0,
+      })
+      expect(
+        (await readLedger(messageId)).map((entry) => entry.entry_type),
+      ).toEqual(['RESERVE', 'RELEASE'])
     },
   )
 })
