@@ -462,8 +462,12 @@ async function settleReservation(
       requestId: job.requestId,
     })
   } catch {
+    // The message is already terminal, so no redelivery will retry this
+    // settle: flag it for out-of-band reconciliation with the exact amount.
     log.error('queue.ledger.settle_failed', {
       error_code: 'SETTLE_FAILED',
+      cost_credits: costCredits,
+      needs_reconciliation: true,
     })
   }
 }
@@ -484,8 +488,12 @@ async function releaseReservation(
       requestId: job.requestId,
     })
   } catch {
+    // Same as settle: the terminal write already happened, so the stranded
+    // reservation must be reconciled out of band.
     log.error('queue.ledger.release_failed', {
       error_code: 'RELEASE_FAILED',
+      cost_credits: costCredits,
+      needs_reconciliation: true,
     })
   }
 }

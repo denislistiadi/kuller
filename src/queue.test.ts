@@ -2392,4 +2392,86 @@ describe('queue consumer (T15)', () => {
       ).toEqual(['RESERVE', 'RELEASE'])
     },
   )
+
+  // -------------------------------------------------------------------------
+  // 10. Ledger reconciliation signals
+  // -------------------------------------------------------------------------
+
+  it.each([
+    ['settle', true, 'SENT'],
+    ['release', false, 'FAILED'],
+  ] as const)(
+    'flags a failed %s for reconciliation with the exact cost_credits',
+    async (operation, providerSucceeds, expectedStatus) => {
+      const tenantId = `ten_queue_reconcile_${operation}`
+      const senderId = `sender-queue-reconcile-${operation}`
+      const messageId = `msg-queue-reconcile-${operation}`
+      const logs = captureStructuredLogs()
+
+      await seedTenant(tenantId, 5)
+      await seedSender({
+        id: senderId,
+        tenantId,
+        credentials: { simulate: 'success' },
+      })
+      await seedRoute({
+        id: `route-queue-reconcile-${operation}`,
+        tenantId,
+        purpose: 'otp',
+        priority: 1,
+        senderId,
+      })
+      await seedMessage({
+        messageId,
+        tenantId,
+        purpose: 'otp',
+        recipient: OTP_TO,
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+        costCredits: 2,
+      })
+
+      // Simulated ledger drift: the wallet loses the reservation mid-flight,
+      // so the settle/release batch trips `reserved_credits >= 0` AFTER the
+      // terminal write — exactly the case that needs out-of-band repair.
+      const options: QueueHandlerOptions = {
+        createAdapter: (): ProviderAdapter => ({
+          send: async (): Promise<ProviderSendResult> => {
+            await env.DB.prepare(
+              'UPDATE tenant_wallets SET reserved_credits = 0 WHERE tenant_id = ?',
+            )
+              .bind(tenantId)
+              .run()
+            return providerSucceeds
+              ? { ok: true, providerMessageId: 'mock_reconcile', latencyMs: 0 }
+              : {
+                  ok: false,
+                  retryable: false,
+                  reason: 'PROVIDER_REJECTED',
+                  latencyMs: 0,
+                }
+          },
+        }),
+      }
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+      )
+
+      await handleQueueBatch(createBatch([message]), env, options)
+
+      assertAcked(state)
+      expect((await readMessage(messageId))?.status).toBe(expectedStatus)
+
+      const failure = findLog(logs, `queue.ledger.${operation}_failed`)
+      expect(failure?.fields).toMatchObject({
+        level: 'error',
+        error_code: `${operation.toUpperCase()}_FAILED`,
+        cost_credits: 2,
+        needs_reconciliation: true,
+        tenant_id: tenantId,
+        message_id: messageId,
+      })
+    },
+  )
 })
