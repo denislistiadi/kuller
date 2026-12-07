@@ -51,7 +51,11 @@ class CloudflareQueuePublisher implements QueuePublisher {
 export function buildServices(env: Env, log: Logger): Services {
   const db = drizzle(env.DB)
 
-  const identity = new IdentityService(new D1IdentityRepo(db), log)
+  const identity = new IdentityService(
+    new D1IdentityRepo(db),
+    log,
+    env.OTP_ENC_KEY,
+  )
   const channels = new ChannelsService(
     new D1ChannelsRepo(db),
     env.OTP_ENC_KEY,

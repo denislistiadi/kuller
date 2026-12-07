@@ -2,8 +2,11 @@
  * Dispatch repository: Drizzle queries over the module's own tables.
  *
  * Every method is tenant-scoped (`tenantId` comes from the verified principal)
- * and returns explicit domain types. The repository never exposes raw ORM rows
- * and never returns ciphertext on the HTTP-facing `MessageRecord`; only
+ * and returns explicit domain types. The single exception is
+ * `findMessageByProviderMessageId`: an inbound provider callback only
+ * knows the provider's message id, so it resolves the owning tenant first and
+ * fails closed on ambiguity. The repository never exposes raw ORM rows and
+ * never returns ciphertext on the HTTP-facing `MessageRecord`; only
  * `DispatchMessagePayload` (queue consumer) carries `recipientEnc` /
  * `payloadEnc`.
  *
@@ -21,6 +24,9 @@
  *   SQL `UPDATE` that writes the terminal status, using
  *   `CASE WHEN is_sensitive = 1`. The `WHERE` clause also restricts legal
  *   source states, so a terminal row can never be downgraded.
+ * - `applyDeliveryCallback` is a compare-and-set on `status = 'SENT'` only, so
+ *   a provider webhook can never overtake the queue consumer's
+ *   `PROCESSING -> SENT` write, nor rewrite an already final message.
  */
 
 import { and, asc, eq, gt, inArray, lte, sql } from 'drizzle-orm'
@@ -53,6 +59,10 @@ export type {
   MessageStatus,
   TerminalMessageStatus,
 }
+
+/** Final statuses a provider delivery callback may write. */
+const DELIVERY_CALLBACK_STATUSES = ['DELIVERED', 'FAILED'] as const
+export type DeliveryCallbackStatus = (typeof DELIVERY_CALLBACK_STATUSES)[number]
 
 /** HTTP-safe message summary. Ciphertext is intentionally absent. */
 export interface MessageRecord {
@@ -214,6 +224,17 @@ export interface DispatchRepo {
     messageId: string,
   ): Promise<MessageRecord | null>
 
+  /**
+   * Provider-callback correlation. Deliberately NOT tenant-scoped: an
+   * inbound webhook only carries the provider's message id, so this lookup
+   * resolves the owning tenant. Returns the HTTP-safe summary (never
+   * ciphertext), `null` when unknown, and fails closed with `CONFLICT` when
+   * the id matches more than one message.
+   */
+  findMessageByProviderMessageId(
+    providerMessageId: string,
+  ): Promise<MessageRecord | null>
+
   /** Queue-consumer lookup including `recipientEnc` / `payloadEnc`. */
   findMessageForDispatch(
     tenantId: string,
@@ -253,6 +274,23 @@ export interface DispatchRepo {
   ): Promise<MessageRecord | null>
 
   /**
+   * Provider delivery callback: `SENT -> DELIVERED | FAILED` only.
+   *
+   * The compare-and-set `WHERE tenant_id = ? AND id = ? AND status = 'SENT'`
+   * means a callback that arrives while the message is still `QUEUED` /
+   * `PROCESSING`, or after it is already `DELIVERED` / `FAILED`, updates no
+   * row and returns `null`. The same statement re-applies the sensitive
+   * ciphertext scrub, so the terminal-state CHECK constraint always holds.
+   */
+  applyDeliveryCallback(
+    tenantId: string,
+    messageId: string,
+    status: DeliveryCallbackStatus,
+    failureCode?: string | null,
+    updatedAt?: string,
+  ): Promise<MessageRecord | null>
+
+  /**
    * Non-terminal transition (`QUEUED` / `PROCESSING`). Terminal statuses are
    * rejected so no caller can bypass the scrubbing path.
    */
@@ -281,6 +319,8 @@ type IdempotencyKeyRow = typeof idempotencyKeys.$inferSelect
 
 const MAX_DELIVERY_ATTEMPTS = 100
 const MAX_IDEMPOTENCY_KEY_LENGTH = 256
+const MAX_PROVIDER_MESSAGE_ID_LENGTH = 256
+const MAX_FAILURE_CODE_LENGTH = 64
 const MAX_ERROR_CHAIN_DEPTH = 6
 const MIN_RESPONSE_STATUS = 100
 const MAX_RESPONSE_STATUS = 599
@@ -340,16 +380,24 @@ function assertValidEnum<T extends string>(
 }
 
 /**
- * Legal source states for a terminal transition:
- * - `DELIVERED` may follow `QUEUED` / `PROCESSING` / `SENT` (provider callback).
- * - `FAILED` may also follow `SENT` (provider delivery failure webhook).
+ * Legal source states for a terminal transition on the queue/compensation
+ * path (`markTerminalAndScrubSensitive`):
+ * - `DELIVERED` may follow `QUEUED` / `PROCESSING` / `SENT`.
+ * - `FAILED` may only follow an active message (`QUEUED` / `PROCESSING`). A
+ *   `SENT` message is never failed here, so a consumer that lost a race can
+ *   never overwrite another consumer's successful `SENT` write.
  * - `SENT` may only follow an active message, never another terminal state.
- * In particular `FAILED -> SENT/DELIVERED` and `DELIVERED -> *` stay illegal.
+ * In particular `SENT -> FAILED`, `FAILED -> SENT/DELIVERED` and
+ * `DELIVERED -> *` are illegal on this path.
+ *
+ * Provider callbacks must NOT use this path: `SENT -> DELIVERED | FAILED` is
+ * owned exclusively by `applyDeliveryCallback`, which only accepts `SENT` as
+ * the source state.
  */
 function terminalTransitionSources(
   status: TerminalMessageStatus,
 ): readonly MessageStatus[] {
-  if (status === 'DELIVERED' || status === 'FAILED') {
+  if (status === 'DELIVERED') {
     return ['QUEUED', 'PROCESSING', 'SENT']
   }
 
@@ -412,6 +460,14 @@ function assertBoundedText(
   }
 
   return validated
+}
+
+/** `null` / `undefined` stay `null`; any provided code must be short and non-empty. */
+function normalizeOptionalFailureCode(
+  failureCode: string | null | undefined,
+): string | null {
+  if (failureCode === null || failureCode === undefined) return null
+  return assertBoundedText(failureCode, 'Failure code', MAX_FAILURE_CODE_LENGTH)
 }
 
 function assertSafeInteger(
@@ -858,6 +914,32 @@ export class D1DispatchRepo implements DispatchRepo {
     return row === undefined ? null : toMessageRecord(row)
   }
 
+  async findMessageByProviderMessageId(
+    providerMessageId: string,
+  ): Promise<MessageRecord | null> {
+    const validatedProviderMessageId = assertBoundedText(
+      providerMessageId,
+      'Provider message id',
+      MAX_PROVIDER_MESSAGE_ID_LENGTH,
+    )
+
+    // `limit(2)` is enough to detect ambiguity without an unbounded scan.
+    const rows = await this.db
+      .select(messageSummarySelection())
+      .from(messages)
+      .where(eq(messages.providerMessageId, validatedProviderMessageId))
+      .limit(2)
+
+    if (rows.length > 1) {
+      // Provider ids are not unique by schema. Guessing a tenant here could
+      // let one tenant's callback mutate another tenant's message.
+      throw new AppError('CONFLICT', 'Ambiguous provider message id')
+    }
+
+    const [row] = rows
+    return row === undefined ? null : toMessageRecord(row)
+  }
+
   async findMessageForDispatch(
     tenantId: string,
     messageId: string,
@@ -998,6 +1080,55 @@ export class D1DispatchRepo implements DispatchRepo {
           eq(messages.tenantId, tenantId),
           eq(messages.id, messageId),
           inArray(messages.status, sourceStatuses),
+        ),
+      )
+      .returning(messageSummarySelection())
+
+    return row === undefined ? null : toMessageRecord(row)
+  }
+
+  async applyDeliveryCallback(
+    tenantId: string,
+    messageId: string,
+    status: DeliveryCallbackStatus,
+    failureCode?: string | null,
+    updatedAt?: string,
+  ): Promise<MessageRecord | null> {
+    assertNonEmptyText(tenantId, 'Tenant id')
+    assertNonEmptyText(messageId, 'Message id')
+    const callbackStatus = assertValidEnum(
+      status,
+      DELIVERY_CALLBACK_STATUSES,
+      'Delivery callback status',
+    )
+    // A `DELIVERED` callback never carries a failure code.
+    const effectiveFailureCode =
+      callbackStatus === 'FAILED'
+        ? normalizeOptionalFailureCode(failureCode)
+        : null
+    const effectiveUpdatedAt = updatedAt ?? currentIsoTimestamp()
+
+    // Same scrub expressions as `markTerminalAndScrubSensitive`: a `SENT`
+    // sensitive row is already scrubbed, but re-applying the CASE keeps the
+    // terminal-ciphertext CHECK constraint safe by construction.
+    const payloadEnc = sql`case when ${messages.isSensitive} = 1 then null else ${messages.payloadEnc} end`
+    const recipientEnc = sql`case when ${messages.isSensitive} = 1 then null else ${messages.recipientEnc} end`
+
+    const [row] = await this.db
+      .update(messages)
+      .set({
+        status: callbackStatus,
+        failureCode: sql`coalesce(${effectiveFailureCode}, ${messages.failureCode})`,
+        updatedAt: effectiveUpdatedAt,
+        payloadEnc,
+        recipientEnc,
+      })
+      .where(
+        and(
+          eq(messages.tenantId, tenantId),
+          eq(messages.id, messageId),
+          // Only the queue consumer's `SENT` write may precede a callback.
+          eq(messages.status, 'SENT'),
         ),
       )
       .returning(messageSummarySelection())

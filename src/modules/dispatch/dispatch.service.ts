@@ -33,6 +33,7 @@ import type { ChannelsService } from '../channels'
 import type { LedgerService } from '../ledger'
 import type {
   DeliveryAttemptRecord,
+  DeliveryCallbackStatus,
   DispatchMessagePayload,
   DispatchPurpose,
   DispatchRepo,
@@ -585,7 +586,11 @@ export class DispatchService {
     )
   }
 
-  /** Records the sender currently handling the message (failover pointer). */
+  /**
+   * Records the sender currently handling the message (failover pointer).
+   * `null` means the message is missing or already terminal, so the caller
+   * must not send it.
+   */
   async updateActiveSender(
     tenantId: string,
     messageId: string,
@@ -598,6 +603,72 @@ export class DispatchService {
       undefined,
       activeSenderId,
     )
+  }
+
+  /**
+   * Provider-callback ports. The inbound webhook handler
+   * (`POST /webhooks/inbound/:provider`) correlates and finalizes messages
+   * only through these methods.
+   */
+
+  /**
+   * Resolve a provider message id to its HTTP-safe message summary.
+   *
+   * Not tenant-scoped on purpose: the webhook only knows the provider id and
+   * must learn the owning tenant before verifying that tenant's HMAC secret.
+   * Ambiguous ids fail closed with `CONFLICT` in the repository.
+   */
+  async findByProviderMessageId(
+    providerMessageId: string,
+  ): Promise<MessageRecord | null> {
+    if (
+      typeof providerMessageId !== 'string' ||
+      providerMessageId.trim().length === 0
+    ) {
+      throw new AppError('VALIDATION', 'Provider message id is required')
+    }
+
+    return this.repo.findMessageByProviderMessageId(providerMessageId)
+  }
+
+  /**
+   * Apply a provider delivery report: `SENT -> DELIVERED | FAILED` only.
+   *
+   * Returns `null` (no-op) when the message is not `SENT`: still queued or
+   * processing (a callback can never overtake the queue consumer), already
+   * final, or owned by another tenant.
+   */
+  async applyDeliveryCallback(
+    tenantId: string,
+    messageId: string,
+    status: DeliveryCallbackStatus,
+    failureCode?: string | null,
+  ): Promise<MessageRecord | null> {
+    const updated = await this.repo.applyDeliveryCallback(
+      tenantId,
+      messageId,
+      status,
+      failureCode ?? null,
+    )
+
+    if (updated === null) {
+      this.log.info('dispatch.message.callback_ignored', {
+        tenant_id: tenantId,
+        message_id: messageId,
+        target_status: status,
+      })
+      return null
+    }
+
+    // Ids and closed status codes only: no recipient, payload or provider body.
+    this.log.info('dispatch.message.callback_applied', {
+      tenant_id: tenantId,
+      message_id: messageId,
+      status: updated.status,
+      failure_code: updated.failureCode,
+    })
+
+    return updated
   }
 
   private async dispatchMessage(

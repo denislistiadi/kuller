@@ -49,6 +49,7 @@ import {
   type CreateMessageWithIdempotencyInput,
   type CreateMessageWithIdempotencyResult,
   type DeliveryAttemptRecord,
+  type DeliveryCallbackStatus,
   type DispatchMessagePayload,
   type DispatchPurpose,
   type DispatchRepo,
@@ -209,6 +210,13 @@ class FakeDispatchRepo implements DispatchRepo {
     failureCode: string | null
   }> = []
   readonly deleteCalls: Array<{ tenantId: string; key: string }> = []
+  readonly providerLookupCalls: string[] = []
+  readonly callbackCalls: Array<{
+    tenantId: string
+    messageId: string
+    status: DeliveryCallbackStatus
+    failureCode: string | null
+  }> = []
 
   nextCreateResult: 'applied' | 'replay' = 'applied'
   raceIdempotency: IdempotencyKeyRecord | null = null
@@ -295,6 +303,19 @@ class FakeDispatchRepo implements DispatchRepo {
       : null
   }
 
+  async findMessageByProviderMessageId(
+    providerMessageId: string,
+  ): Promise<MessageRecord | null> {
+    this.providerLookupCalls.push(providerMessageId)
+    const matches = [...this.messages.values()].filter(
+      (message) => message.providerMessageId === providerMessageId,
+    )
+    if (matches.length > 1) {
+      throw new AppError('CONFLICT', 'Ambiguous provider message id')
+    }
+    return matches[0] ?? null
+  }
+
   async findMessageForDispatch(): Promise<DispatchMessagePayload | null> {
     return null
   }
@@ -379,6 +400,43 @@ class FakeDispatchRepo implements DispatchRepo {
       failureCode: failureCode ?? null,
       updatedAt: updatedAt ?? ISO_NOW,
       activeSenderId: activeSenderId ?? existing.activeSenderId,
+    }
+    this.messages.set(messageId, updated)
+    return updated
+  }
+
+  /** Mirrors the D1 compare-and-set: only a tenant-owned `SENT` row changes. */
+  async applyDeliveryCallback(
+    tenantId: string,
+    messageId: string,
+    status: DeliveryCallbackStatus,
+    failureCode?: string | null,
+    updatedAt?: string,
+  ): Promise<MessageRecord | null> {
+    this.callbackCalls.push({
+      tenantId,
+      messageId,
+      status,
+      failureCode: failureCode ?? null,
+    })
+
+    const existing = this.messages.get(messageId)
+    if (
+      existing === undefined ||
+      existing.tenantId !== tenantId ||
+      existing.status !== 'SENT'
+    ) {
+      return null
+    }
+
+    const updated: MessageRecord = {
+      ...existing,
+      status,
+      failureCode:
+        status === 'FAILED'
+          ? (failureCode ?? existing.failureCode)
+          : existing.failureCode,
+      updatedAt: updatedAt ?? ISO_NOW,
     }
     this.messages.set(messageId, updated)
     return updated
@@ -1140,6 +1198,122 @@ describe('DispatchService getMessage (unit)', () => {
       service.getMessage(PRINCIPAL, 'msg-unknown'),
     ).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 })
   })
+})
+
+describe('DispatchService provider callback ports (unit)', () => {
+  it('rejects an empty provider message id before touching the repository', async () => {
+    const { repo, service } = createHarness()
+
+    for (const invalid of ['', '   ']) {
+      await expect(
+        service.findByProviderMessageId(invalid),
+      ).rejects.toMatchObject({ code: 'VALIDATION', status: 422 })
+    }
+    expect(repo.providerLookupCalls).toHaveLength(0)
+  })
+
+  it('delegates provider id lookups and propagates ambiguity as CONFLICT', async () => {
+    const { repo, service } = createHarness()
+    const message = storedMessage({
+      id: 'msg-provider-1',
+      status: 'SENT',
+      providerMessageId: 'prov-unit-1',
+    })
+    repo.messages.set(message.id, message)
+
+    await expect(
+      service.findByProviderMessageId('prov-unit-1'),
+    ).resolves.toEqual(message)
+    await expect(
+      service.findByProviderMessageId('prov-unknown'),
+    ).resolves.toBeNull()
+
+    repo.messages.set(
+      'msg-provider-dup',
+      storedMessage({
+        id: 'msg-provider-dup',
+        tenantId: 'ten_other',
+        status: 'SENT',
+        providerMessageId: 'prov-unit-1',
+      }),
+    )
+    await expect(
+      service.findByProviderMessageId('prov-unit-1'),
+    ).rejects.toMatchObject({ code: 'CONFLICT', status: 409 })
+  })
+
+  it('applies SENT -> FAILED and logs callback_applied without PII', async () => {
+    const { repo, entries, service } = createHarness()
+    const message = storedMessage({
+      id: 'msg-callback-1',
+      status: 'SENT',
+      providerMessageId: 'prov-callback-1',
+    })
+    repo.messages.set(message.id, message)
+
+    const updated = await service.applyDeliveryCallback(
+      PRINCIPAL.tenantId,
+      message.id,
+      'FAILED',
+      'PROVIDER_REJECTED',
+    )
+
+    expect(updated).toMatchObject({
+      id: message.id,
+      status: 'FAILED',
+      failureCode: 'PROVIDER_REJECTED',
+      providerMessageId: 'prov-callback-1',
+    })
+    expect(repo.callbackCalls).toEqual([
+      {
+        tenantId: PRINCIPAL.tenantId,
+        messageId: message.id,
+        status: 'FAILED',
+        failureCode: 'PROVIDER_REJECTED',
+      },
+    ])
+
+    const applied = entries.find(
+      (entry) => entry.msg === 'dispatch.message.callback_applied',
+    )
+    expect(applied?.level).toBe('info')
+    expect(applied?.fields).toEqual({
+      tenant_id: PRINCIPAL.tenantId,
+      message_id: message.id,
+      status: 'FAILED',
+      failure_code: 'PROVIDER_REJECTED',
+    })
+
+    const serialized = JSON.stringify(entries)
+    expect(serialized).not.toContain(OTP_TO)
+    expect(serialized).not.toContain(message.recipientMasked)
+  })
+
+  it.each(['QUEUED', 'PROCESSING', 'DELIVERED', 'FAILED'] as const)(
+    'ignores a callback for a %s message',
+    async (status) => {
+      const { repo, entries, service } = createHarness()
+      const message = storedMessage({ id: `msg-callback-${status}`, status })
+      repo.messages.set(message.id, message)
+
+      await expect(
+        service.applyDeliveryCallback(
+          PRINCIPAL.tenantId,
+          message.id,
+          'DELIVERED',
+        ),
+      ).resolves.toBeNull()
+
+      expect(repo.messages.get(message.id)?.status).toBe(status)
+      expect(
+        entries.some((entry) => entry.msg === 'dispatch.message.callback_applied'),
+      ).toBe(false)
+      expect(
+        entries.find((entry) => entry.msg === 'dispatch.message.callback_ignored')
+          ?.fields,
+      ).toMatchObject({ message_id: message.id, target_status: 'DELIVERED' })
+    },
+  )
 })
 
 describe('decryptDispatchMessage (unit)', () => {
@@ -2423,7 +2597,7 @@ describe('Dispatch HTTP & D1 integration', () => {
     expect((await selectMessage(sentBody.id))?.status).toBe('PROCESSING')
   })
 
-  it('allows SENT -> FAILED but never terminal downgrades', async () => {
+  it('rejects SENT -> FAILED on the queue path (callback-only) and never downgrades terminal states', async () => {
     const repo = new D1DispatchRepo(drizzle(env.DB))
     const sentResponse = await testApp.request(
       '/v1/otp/send',
@@ -2454,12 +2628,30 @@ describe('Dispatch HTTP & D1 integration', () => {
       payload_enc: null,
     })
 
-    // Provider delivery failure after SENT is the legal T16 probe.
-    const failed = await repo.markTerminalAndScrubSensitive(
+    // The queue/compensation path can no longer fail a SENT message: a
+    // consumer that lost a race must never overwrite a successful send.
+    await expect(
+      repo.markTerminalAndScrubSensitive(
+        TENANT_A,
+        sentBody.id,
+        'FAILED',
+        null,
+        'LATE_QUEUE_FAILURE',
+      ),
+    ).resolves.toBeNull()
+    expect(await selectMessage(sentBody.id)).toMatchObject({
+      status: 'SENT',
+      provider_message_id: 'provider-sent-1',
+      failure_code: null,
+      recipient_enc: null,
+      payload_enc: null,
+    })
+
+    // A provider delivery failure after SENT goes through the callback port.
+    const failed = await repo.applyDeliveryCallback(
       TENANT_A,
       sentBody.id,
       'FAILED',
-      null,
       'PROVIDER_DELIVERY_FAILED',
     )
     expect(failed).toMatchObject({
@@ -2515,5 +2707,211 @@ describe('Dispatch HTTP & D1 integration', () => {
       ),
     ).resolves.toBeNull()
     expect((await selectMessage(deliveredBody.id))?.status).toBe('DELIVERED')
+  })
+
+  // -------------------------------------------------------------------------
+  // Provider callback ports
+  // -------------------------------------------------------------------------
+
+  async function sendAccepted(
+    path: '/v1/otp/send' | '/v1/messages/send',
+    idempotencyKey: string,
+  ): Promise<MessageAcceptedBody> {
+    const response = await testApp.request(
+      path,
+      postInit(
+        KEY_A,
+        path === '/v1/otp/send' ? OTP_BODY : NOTIF_BODY,
+        idempotencyKey,
+      ),
+      env,
+    )
+    expect(response.status).toBe(202)
+    return readJson<MessageAcceptedBody>(response)
+  }
+
+  it('finds a message by provider id as a safe summary, null when unknown, CONFLICT when ambiguous', async () => {
+    const repo = new D1DispatchRepo(drizzle(env.DB))
+
+    // Non-sensitive notification: its ciphertext survives SENT, so the
+    // "no ciphertext in the summary" assertion has real values to look for.
+    const notif = await sendAccepted('/v1/messages/send', 'idem-http-provider-lookup')
+    await repo.markTerminalAndScrubSensitive(
+      TENANT_A,
+      notif.id,
+      'SENT',
+      'provider-lookup-1',
+    )
+    const notifRow = await selectMessage(notif.id)
+    if (
+      notifRow === null ||
+      notifRow.payload_enc === null ||
+      notifRow.recipient_enc === null
+    ) {
+      throw new Error('Expected non-sensitive ciphertext to survive SENT')
+    }
+
+    const found = await repo.findMessageByProviderMessageId('provider-lookup-1')
+    if (found === null) throw new Error('Expected a provider id match')
+
+    expect(found).toMatchObject({
+      id: notif.id,
+      tenantId: TENANT_A,
+      purpose: 'notification',
+      status: 'SENT',
+      providerMessageId: 'provider-lookup-1',
+      isSensitive: false,
+    })
+    expect(Object.keys(found).sort()).toEqual([
+      'activeSenderId',
+      'costCredits',
+      'createdAt',
+      'failureCode',
+      'id',
+      'isSensitive',
+      'providerMessageId',
+      'purpose',
+      'recipientMasked',
+      'status',
+      'tenantId',
+      'updatedAt',
+    ])
+    const serialized = JSON.stringify(found)
+    expect(serialized).not.toContain(notifRow.payload_enc)
+    expect(serialized).not.toContain(notifRow.recipient_enc)
+    expect(serialized).not.toContain(notifRow.recipient_hash)
+    expect(serialized).not.toContain(NOTIF_TO)
+
+    await expect(
+      repo.findMessageByProviderMessageId('provider-unknown'),
+    ).resolves.toBeNull()
+    await expect(
+      repo.findMessageByProviderMessageId('   '),
+    ).rejects.toMatchObject({ code: 'VALIDATION' })
+
+    // Two messages sharing one provider id must never resolve to a guess.
+    const first = await sendAccepted('/v1/otp/send', 'idem-http-provider-dup-1')
+    const second = await sendAccepted('/v1/otp/send', 'idem-http-provider-dup-2')
+    await repo.markTerminalAndScrubSensitive(TENANT_A, first.id, 'SENT', 'provider-dup')
+    await repo.markTerminalAndScrubSensitive(TENANT_A, second.id, 'SENT', 'provider-dup')
+
+    await expect(
+      repo.findMessageByProviderMessageId('provider-dup'),
+    ).rejects.toMatchObject({ code: 'CONFLICT', status: 409 })
+  })
+
+  it('applies SENT -> DELIVERED and SENT -> FAILED callbacks with the scrub CASE', async () => {
+    const repo = new D1DispatchRepo(drizzle(env.DB))
+
+    const delivered = await sendAccepted('/v1/otp/send', 'idem-http-callback-delivered')
+    await repo.markTerminalAndScrubSensitive(TENANT_A, delivered.id, 'SENT', 'provider-cb-delivered')
+
+    const deliveredRecord = await repo.applyDeliveryCallback(
+      TENANT_A,
+      delivered.id,
+      'DELIVERED',
+      'IGNORED_FOR_DELIVERED',
+      '2026-12-03T00:05:00.000Z',
+    )
+    expect(deliveredRecord).toMatchObject({
+      id: delivered.id,
+      status: 'DELIVERED',
+      providerMessageId: 'provider-cb-delivered',
+      failureCode: null,
+      updatedAt: '2026-12-03T00:05:00.000Z',
+    })
+    expect(await selectMessage(delivered.id)).toMatchObject({
+      status: 'DELIVERED',
+      is_sensitive: 1,
+      provider_message_id: 'provider-cb-delivered',
+      failure_code: null,
+      payload_enc: null,
+      recipient_enc: null,
+    })
+
+    const failed = await sendAccepted('/v1/otp/send', 'idem-http-callback-failed')
+    await repo.markTerminalAndScrubSensitive(TENANT_A, failed.id, 'SENT', 'provider-cb-failed')
+
+    const failedRecord = await repo.applyDeliveryCallback(
+      TENANT_A,
+      failed.id,
+      'FAILED',
+      'PROVIDER_REJECTED',
+    )
+    expect(failedRecord).toMatchObject({
+      status: 'FAILED',
+      providerMessageId: 'provider-cb-failed',
+      failureCode: 'PROVIDER_REJECTED',
+    })
+    expect(await selectMessage(failed.id)).toMatchObject({
+      status: 'FAILED',
+      failure_code: 'PROVIDER_REJECTED',
+      payload_enc: null,
+      recipient_enc: null,
+    })
+
+    // Non-sensitive rows keep ciphertext through the callback (CASE branch).
+    const notif = await sendAccepted('/v1/messages/send', 'idem-http-callback-notif')
+    await repo.markTerminalAndScrubSensitive(TENANT_A, notif.id, 'SENT', 'provider-cb-notif')
+    const notifBefore = await selectMessage(notif.id)
+    expect(notifBefore?.payload_enc).not.toBeNull()
+
+    await expect(
+      repo.applyDeliveryCallback(TENANT_A, notif.id, 'DELIVERED'),
+    ).resolves.toMatchObject({ status: 'DELIVERED' })
+    const notifAfter = await selectMessage(notif.id)
+    expect(notifAfter?.status).toBe('DELIVERED')
+    expect(notifAfter?.payload_enc).toBe(notifBefore?.payload_enc)
+    expect(notifAfter?.recipient_enc).toBe(notifBefore?.recipient_enc)
+
+    // Final states are sinks for callbacks too.
+    await expect(
+      repo.applyDeliveryCallback(TENANT_A, delivered.id, 'FAILED', 'LATE_FAILURE'),
+    ).resolves.toBeNull()
+    await expect(
+      repo.applyDeliveryCallback(TENANT_A, failed.id, 'DELIVERED'),
+    ).resolves.toBeNull()
+    expect((await selectMessage(delivered.id))?.status).toBe('DELIVERED')
+    expect((await selectMessage(failed.id))?.status).toBe('FAILED')
+    expect((await selectMessage(failed.id))?.failure_code).toBe('PROVIDER_REJECTED')
+  })
+
+  it('never lets a callback overtake QUEUED/PROCESSING or touch another tenant', async () => {
+    const repo = new D1DispatchRepo(drizzle(env.DB))
+
+    const queued = await sendAccepted('/v1/otp/send', 'idem-http-callback-queued')
+    await expect(
+      repo.applyDeliveryCallback(TENANT_A, queued.id, 'DELIVERED'),
+    ).resolves.toBeNull()
+    await expect(
+      repo.applyDeliveryCallback(TENANT_A, queued.id, 'FAILED', 'EARLY_FAILURE'),
+    ).resolves.toBeNull()
+    expect(await selectMessage(queued.id)).toMatchObject({
+      status: 'QUEUED',
+      failure_code: null,
+    })
+    // The ciphertext the queue consumer still needs is untouched.
+    expect((await selectMessage(queued.id))?.payload_enc).not.toBeNull()
+
+    const processing = await sendAccepted('/v1/otp/send', 'idem-http-callback-processing')
+    expect(await repo.claimMessageForProcessing(TENANT_A, processing.id)).not.toBeNull()
+    await expect(
+      repo.applyDeliveryCallback(TENANT_A, processing.id, 'DELIVERED'),
+    ).resolves.toBeNull()
+    expect((await selectMessage(processing.id))?.status).toBe('PROCESSING')
+    expect((await selectMessage(processing.id))?.payload_enc).not.toBeNull()
+
+    // A SENT message owned by TENANT_A is invisible to TENANT_B.
+    const sent = await sendAccepted('/v1/otp/send', 'idem-http-callback-foreign')
+    await repo.markTerminalAndScrubSensitive(TENANT_A, sent.id, 'SENT', 'provider-cb-foreign')
+    await expect(
+      repo.applyDeliveryCallback(TENANT_B, sent.id, 'DELIVERED'),
+    ).resolves.toBeNull()
+    expect((await selectMessage(sent.id))?.status).toBe('SENT')
+
+    await expect(
+      repo.applyDeliveryCallback(TENANT_A, sent.id, 'FAILED', 'x'.repeat(65)),
+    ).rejects.toMatchObject({ code: 'VALIDATION' })
+    expect((await selectMessage(sent.id))?.status).toBe('SENT')
   })
 })

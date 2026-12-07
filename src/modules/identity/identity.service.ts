@@ -5,10 +5,15 @@
  * `drizzle-orm`. The repository and logger are injected via the constructor.
  * API keys are generated as `klr_live_<64 hex chars>`, hashed with SHA-256 and
  * never stored or logged in plaintext.
+ *
+ * Tenant webhook secrets (`tenants.webhook_secret_enc`) are AES-256-GCM
+ * ciphertext bound to `tenantWebhookSecretAad(tenantId)`. They are decrypted
+ * only on demand for inbound webhook HMAC verification and neither the
+ * ciphertext nor the plaintext is ever logged.
  */
 
 import type { Permission, Principal } from '../../shared/authz'
-import { sha256Hex } from '../../shared/crypto'
+import { decryptAesGcm, sha256Hex } from '../../shared/crypto'
 import { AppError } from '../../shared/errors'
 import type { Logger } from '../../shared/log'
 import type { ApiKeyRecord, IdentityRepo } from './identity.repo'
@@ -41,13 +46,74 @@ function uniquePermissions(permissions: readonly Permission[]): Permission[] {
   return unique
 }
 
+/**
+ * AAD binding a webhook secret ciphertext to exactly one tenant, so a row
+ * copied onto another tenant can never decrypt.
+ */
+export function tenantWebhookSecretAad(tenantId: string): string {
+  return `identity:tenant:${tenantId}:webhook_secret`
+}
+
 export class IdentityService {
   private readonly repo: IdentityRepo
   private readonly log: Logger
+  private readonly encryptionKeyBase64: string | undefined
 
-  constructor(repo: IdentityRepo, log: Logger) {
+  constructor(repo: IdentityRepo, log: Logger, encryptionKeyBase64?: string) {
     this.repo = repo
     this.log = log
+    this.encryptionKeyBase64 = encryptionKeyBase64
+  }
+
+  /**
+   * Decrypt the webhook HMAC secret of an active tenant.
+   *
+   * Returns `null` when the tenant is unknown, suspended or has no secret, so
+   * the caller can reject the callback without learning why. A missing key,
+   * corrupt ciphertext or a ciphertext bound to another tenant fails closed
+   * with `INTERNAL`; neither ciphertext nor plaintext is ever logged.
+   */
+  async getTenantWebhookSecret(tenantId: string): Promise<string | null> {
+    const tenant = await this.repo.findTenantById(tenantId)
+
+    if (
+      tenant === null ||
+      tenant.status !== 'active' ||
+      tenant.webhookSecretEnc === null
+    ) {
+      return null
+    }
+
+    const encryptionKey = this.encryptionKeyBase64
+    if (encryptionKey === undefined || encryptionKey.trim().length === 0) {
+      throw new AppError('INTERNAL', 'Encryption key is not configured')
+    }
+
+    let secret: string
+    try {
+      secret = await decryptAesGcm(
+        tenant.webhookSecretEnc,
+        encryptionKey,
+        tenantWebhookSecretAad(tenantId),
+      )
+    } catch {
+      this.log.error('identity.tenant.webhook_secret_unreadable', {
+        tenant_id: tenantId,
+        error_code: 'WEBHOOK_SECRET_DECRYPT_FAILED',
+      })
+      throw new AppError('INTERNAL', 'Tenant webhook secret could not be decrypted')
+    }
+
+    // An empty HMAC key would accept trivially forgeable signatures.
+    if (secret.length === 0) {
+      this.log.error('identity.tenant.webhook_secret_unreadable', {
+        tenant_id: tenantId,
+        error_code: 'WEBHOOK_SECRET_EMPTY',
+      })
+      throw new AppError('INTERNAL', 'Tenant webhook secret could not be decrypted')
+    }
+
+    return secret
   }
 
   /**
