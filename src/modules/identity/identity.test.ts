@@ -17,11 +17,12 @@ import { drizzle } from 'drizzle-orm/d1'
 import { createMiddleware } from 'hono/factory'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { buildServices } from '../../container'
 import type { AppEnv } from '../../env'
 import { authenticate } from '../../middleware/authenticate'
 import { requestContext } from '../../middleware/request-context'
 import type { Permission, Principal } from '../../shared/authz'
-import { sha256Hex } from '../../shared/crypto'
+import { encryptAesGcm, sha256Hex } from '../../shared/crypto'
 import {
   AppError,
   isAppError,
@@ -37,6 +38,7 @@ import {
   D1IdentityRepo,
   IdentityService,
   identityRoutes,
+  tenantWebhookSecretAad,
   type ActiveApiKeyWithTenant,
   type ApiKeyRecord,
   type CreateApiKeyRecordInput,
@@ -45,6 +47,11 @@ import {
 } from './index'
 
 const ISO_NOW = '2026-12-03T00:00:00.000Z'
+
+/** Deterministic 32-byte AES-256-GCM keys for webhook-secret unit tests. */
+const TEST_ENCRYPTION_KEY = 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY='
+const OTHER_ENCRYPTION_KEY = 'ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA='
+const WEBHOOK_SECRET = 'whsec_tenant_a_never_log_me'
 
 // ---------------------------------------------------------------------------
 // Part A fakes: in-memory repository + capturing logger
@@ -410,6 +417,132 @@ describe('IdentityService (unit)', () => {
         status: 404,
       })
       expect(repo.apiKeys.get(foreign.apiKey.id)?.revokedAt).toBeNull()
+    })
+  })
+
+  describe('getTenantWebhookSecret', () => {
+    async function encryptedSecretFor(
+      tenantId: string,
+      key: string = TEST_ENCRYPTION_KEY,
+      plaintext: string = WEBHOOK_SECRET,
+    ): Promise<string> {
+      return encryptAesGcm(plaintext, key, tenantWebhookSecretAad(tenantId))
+    }
+
+    it('binds the AAD to one tenant', () => {
+      expect(tenantWebhookSecretAad('ten_a')).toBe(
+        'identity:tenant:ten_a:webhook_secret',
+      )
+      expect(tenantWebhookSecretAad('ten_a')).not.toBe(
+        tenantWebhookSecretAad('ten_b'),
+      )
+    })
+
+    it('decrypts the secret of an active tenant without logging it', async () => {
+      const repo = new FakeIdentityRepo()
+      const webhookSecretEnc = await encryptedSecretFor('ten_a')
+      repo.seedTenant({ ...tenantFixture('ten_a'), webhookSecretEnc })
+      const { logger, entries } = createFakeLogger()
+      const service = new IdentityService(repo, logger, TEST_ENCRYPTION_KEY)
+
+      await expect(service.getTenantWebhookSecret('ten_a')).resolves.toBe(
+        WEBHOOK_SECRET,
+      )
+
+      const serialized = JSON.stringify(entries)
+      expect(serialized).not.toContain(WEBHOOK_SECRET)
+      expect(serialized).not.toContain(webhookSecretEnc)
+    })
+
+    it('returns null for an unknown tenant, a suspended tenant or a tenant without a secret', async () => {
+      const repo = new FakeIdentityRepo()
+      repo.seedTenant({
+        ...tenantFixture('ten_suspended', 'suspended'),
+        webhookSecretEnc: await encryptedSecretFor('ten_suspended'),
+      })
+      repo.seedTenant(tenantFixture('ten_no_secret'))
+      const service = new IdentityService(
+        repo,
+        createFakeLogger().logger,
+        TEST_ENCRYPTION_KEY,
+      )
+
+      await expect(service.getTenantWebhookSecret('ten_unknown')).resolves.toBeNull()
+      await expect(
+        service.getTenantWebhookSecret('ten_suspended'),
+      ).resolves.toBeNull()
+      await expect(
+        service.getTenantWebhookSecret('ten_no_secret'),
+      ).resolves.toBeNull()
+    })
+
+    it('returns null before requiring a key, but fails closed when a secret exists and no key is configured', async () => {
+      const repo = new FakeIdentityRepo()
+      repo.seedTenant({
+        ...tenantFixture('ten_a'),
+        webhookSecretEnc: await encryptedSecretFor('ten_a'),
+      })
+      repo.seedTenant(tenantFixture('ten_no_secret'))
+
+      for (const missingKey of [undefined, '', '   ']) {
+        const service = new IdentityService(
+          repo,
+          createFakeLogger().logger,
+          missingKey,
+        )
+
+        await expect(
+          service.getTenantWebhookSecret('ten_no_secret'),
+        ).resolves.toBeNull()
+        await expect(
+          service.getTenantWebhookSecret('ten_a'),
+        ).rejects.toMatchObject({
+          name: 'AppError',
+          code: 'INTERNAL',
+          status: 500,
+          detail: 'Encryption key is not configured',
+        })
+      }
+    })
+
+    it.each([
+      ['a corrupt ciphertext', async (): Promise<string> => 'v1.not-base64!.garbage'],
+      [
+        'a ciphertext bound to another tenant (AAD mismatch)',
+        async (): Promise<string> => encryptedSecretFor('ten_b'),
+      ],
+      [
+        'a ciphertext encrypted with another key',
+        async (): Promise<string> =>
+          encryptedSecretFor('ten_a', OTHER_ENCRYPTION_KEY),
+      ],
+      [
+        'an empty secret',
+        async (): Promise<string> =>
+          encryptedSecretFor('ten_a', TEST_ENCRYPTION_KEY, ''),
+      ],
+    ])('fails closed with INTERNAL for %s without leaking it to logs', async (_label, buildCiphertext) => {
+      const repo = new FakeIdentityRepo()
+      const webhookSecretEnc = await buildCiphertext()
+      repo.seedTenant({ ...tenantFixture('ten_a'), webhookSecretEnc })
+      const { logger, entries } = createFakeLogger()
+      const service = new IdentityService(repo, logger, TEST_ENCRYPTION_KEY)
+
+      await expect(service.getTenantWebhookSecret('ten_a')).rejects.toMatchObject({
+        name: 'AppError',
+        code: 'INTERNAL',
+        status: 500,
+      })
+
+      const failure = entries.find(
+        (entry) => entry.msg === 'identity.tenant.webhook_secret_unreadable',
+      )
+      expect(failure?.level).toBe('error')
+      expect(failure?.fields).toMatchObject({ tenant_id: 'ten_a' })
+
+      const serialized = JSON.stringify(entries)
+      expect(serialized).not.toContain(webhookSecretEnc)
+      expect(serialized).not.toContain(WEBHOOK_SECRET)
     })
   })
 })
@@ -925,5 +1058,39 @@ describe('observability & zero-leak', () => {
     // No log may carry the raw URL with the concrete key id.
     const routes = completed.map((entry) => String(entry['route']))
     expect(routes.some((route) => route.includes(created.apiKey.id))).toBe(false)
+  })
+})
+
+describe('tenant webhook secret (D1 + composition root)', () => {
+  it('decrypts a D1-stored secret with the OTP_ENC_KEY wired by buildServices', async () => {
+    const webhookSecretEnc = await encryptAesGcm(
+      WEBHOOK_SECRET,
+      env.OTP_ENC_KEY,
+      tenantWebhookSecretAad(TENANT_A),
+    )
+    await env.DB.prepare(
+      'UPDATE tenants SET webhook_secret_enc = ? WHERE id IN (?, ?)',
+    )
+      .bind(webhookSecretEnc, TENANT_A, TENANT_SUSPENDED)
+      .run()
+
+    const { logger, entries } = createFakeLogger()
+    const services = buildServices(env, logger)
+
+    await expect(
+      services.identity.getTenantWebhookSecret(TENANT_A),
+    ).resolves.toBe(WEBHOOK_SECRET)
+    // Suspended tenants never yield a secret, even when one is stored.
+    await expect(
+      services.identity.getTenantWebhookSecret(TENANT_SUSPENDED),
+    ).resolves.toBeNull()
+    // TENANT_B has no secret configured.
+    await expect(
+      services.identity.getTenantWebhookSecret(TENANT_B),
+    ).resolves.toBeNull()
+
+    const serialized = JSON.stringify(entries)
+    expect(serialized).not.toContain(WEBHOOK_SECRET)
+    expect(serialized).not.toContain(webhookSecretEnc)
   })
 })

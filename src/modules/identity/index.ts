@@ -6,7 +6,7 @@
  */
 
 export { identityRoutes } from './identity.routes'
-export { IdentityService } from './identity.service'
+export { IdentityService, tenantWebhookSecretAad } from './identity.service'
 export { D1IdentityRepo } from './identity.repo'
 
 export type {
