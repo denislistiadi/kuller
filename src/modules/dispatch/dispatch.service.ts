@@ -586,7 +586,11 @@ export class DispatchService {
     )
   }
 
-  /** Records the sender currently handling the message (failover pointer). */
+  /**
+   * Records the sender currently handling the message (failover pointer).
+   * `null` means the message is missing or already terminal, so the caller
+   * must not send it.
+   */
   async updateActiveSender(
     tenantId: string,
     messageId: string,

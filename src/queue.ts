@@ -20,6 +20,8 @@
  * - Provider failures and timeouts fail over to the next active route in the
  *   same invocation. When every route has failed, the message is terminal
  *   `FAILED` and the reservation is released.
+ * - Right before `adapter.send()` the active-sender write doubles as a status
+ *   guard: if the message became terminal meanwhile, nothing is sent.
  *
  * Zero-leak invariants: recipients, OTP codes, message text, ciphertext and
  * sender credentials are never logged, never written to `delivery_attempts`
@@ -735,11 +737,20 @@ async function orchestrateMessage(
     }
 
     // Pacer granted the slot: record the sender now handling the message.
-    await services.dispatch.updateActiveSender(
+    // The write only matches `QUEUED` / `PROCESSING`, so `null` means another
+    // actor already finalized the message: sending now would double-deliver.
+    const activeUpdated = await services.dispatch.updateActiveSender(
       job.tenantId,
       job.messageId,
       route.senderId,
     )
+
+    if (activeUpdated === null) {
+      log.info('queue.message.terminal_before_send', {
+        sender_id: route.senderId,
+      })
+      return ACK
+    }
 
     const adapter = options.createAdapter(route.providerType)
     let result: ProviderSendResult
