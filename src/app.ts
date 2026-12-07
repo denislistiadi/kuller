@@ -414,7 +414,7 @@ app.use(
       'X-Request-Id',
       'traceparent',
     ],
-    exposeHeaders: ['X-Request-Id', 'Retry-After'],
+    exposeHeaders: ['X-Request-Id', 'Retry-After', 'Idempotency-Replayed'],
     maxAge: 600,
   }),
 )
