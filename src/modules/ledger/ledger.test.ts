@@ -33,6 +33,7 @@ import { createRouter } from '../../shared/router'
 import { ChannelsService, D1ChannelsRepo } from '../channels'
 import { D1DispatchRepo, DispatchService, type QueuePublisher } from '../dispatch'
 import { D1IdentityRepo, IdentityService } from '../identity'
+import { D1WebhooksRepo, WebhooksService } from '../webhooks'
 import {
   D1LedgerRepo,
   LedgerService,
@@ -685,17 +686,24 @@ const servicesMiddleware = createMiddleware<AppEnv>(async (c, next) => {
     c.var.log,
   )
   const ledger = new LedgerService(new D1LedgerRepo(db), c.var.log)
+  const dispatch = new DispatchService(
+    new D1DispatchRepo(db),
+    channels,
+    ledger,
+    noopQueuePublisher,
+    c.env.OTP_ENC_KEY,
+    c.var.log,
+  )
 
   c.set('svc', {
     identity,
     channels,
     ledger,
-    dispatch: new DispatchService(
-      new D1DispatchRepo(db),
-      channels,
-      ledger,
-      noopQueuePublisher,
-      c.env.OTP_ENC_KEY,
+    dispatch,
+    webhooks: new WebhooksService(
+      new D1WebhooksRepo(db),
+      dispatch,
+      identity,
       c.var.log,
     ),
   })

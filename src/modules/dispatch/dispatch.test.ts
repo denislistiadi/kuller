@@ -38,6 +38,7 @@ import {
   type CreditMutationCommand,
   type LedgerMutationResult,
 } from '../ledger'
+import { D1WebhooksRepo, WebhooksService } from '../webhooks'
 import {
   D1DispatchRepo,
   DispatchService,
@@ -1597,17 +1598,24 @@ const servicesMiddleware = createMiddleware<AppEnv>(async (c, next) => {
     c.var.log,
   )
   const ledger = new LedgerService(new D1LedgerRepo(db), c.var.log)
+  const dispatch = new DispatchService(
+    new D1DispatchRepo(db),
+    channels,
+    ledger,
+    testQueuePublisher,
+    c.env.OTP_ENC_KEY,
+    c.var.log,
+  )
 
   c.set('svc', {
     identity,
     channels,
     ledger,
-    dispatch: new DispatchService(
-      new D1DispatchRepo(db),
-      channels,
-      ledger,
-      testQueuePublisher,
-      c.env.OTP_ENC_KEY,
+    dispatch,
+    webhooks: new WebhooksService(
+      new D1WebhooksRepo(db),
+      dispatch,
+      identity,
       c.var.log,
     ),
   })

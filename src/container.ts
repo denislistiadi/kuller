@@ -3,7 +3,7 @@
  *
  * The only module allowed to call `new XRepo` / `new XService`. It receives the
  * Worker `Env` and a request-scoped `Logger`, builds one Drizzle D1 client for
- * that graph and wires the four module services. No Hono import and no mutable
+ * that graph and wires the five module services. No Hono import and no mutable
  * module-scope state: every call returns a fresh, isolated graph.
  */
 
@@ -23,6 +23,7 @@ import {
 } from './modules/dispatch'
 import { D1IdentityRepo, IdentityService } from './modules/identity'
 import { D1LedgerRepo, LedgerService } from './modules/ledger'
+import { D1WebhooksRepo, WebhooksService } from './modules/webhooks'
 import type { Logger } from './shared/log'
 
 /**
@@ -70,6 +71,12 @@ export function buildServices(env: Env, log: Logger): Services {
     env.OTP_ENC_KEY,
     log,
   )
+  const webhooks = new WebhooksService(
+    new D1WebhooksRepo(db),
+    dispatch,
+    identity,
+    log,
+  )
 
-  return { identity, channels, ledger, dispatch }
+  return { identity, channels, ledger, dispatch, webhooks }
 }

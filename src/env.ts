@@ -13,6 +13,7 @@ import type { ChannelsService } from './modules/channels'
 import type { DispatchService } from './modules/dispatch'
 import type { IdentityService } from './modules/identity'
 import type { LedgerService } from './modules/ledger'
+import type { WebhooksService } from './modules/webhooks'
 import type { Principal } from './shared/authz'
 import type { Logger } from './shared/log'
 
@@ -22,6 +23,7 @@ export interface Services {
   readonly channels: ChannelsService
   readonly ledger: LedgerService
   readonly dispatch: DispatchService
+  readonly webhooks: WebhooksService
 }
 
 /** Values guaranteed to be set on every request by global middleware. */
