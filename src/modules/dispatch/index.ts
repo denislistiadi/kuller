@@ -34,6 +34,7 @@ export type {
   CreateMessageWithIdempotencyInput,
   CreateMessageWithIdempotencyResult,
   DeliveryAttemptRecord,
+  DeliveryCallbackStatus,
   DispatchMessagePayload,
   DispatchProviderType,
   DispatchPurpose,
