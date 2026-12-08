@@ -33,6 +33,10 @@
       {
         "name": "SENDER_PACER",
         "class_name": "SenderPacerDO"
+      },
+      {
+        "name": "DISPATCH_QUEUE",
+        "class_name": "DispatchQueueDO"
       }
     ]
   },
@@ -40,6 +44,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["SenderPacerDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["DispatchQueueDO"]
     }
   ],
 
