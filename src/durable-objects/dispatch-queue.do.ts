@@ -36,11 +36,15 @@ import { DurableObject } from 'cloudflare:workers'
 import type { DispatchPurpose, DispatchQueueJob } from '../modules/dispatch'
 import { handleQueueBatch } from '../queue'
 import { createLogger } from '../shared/log'
+import {
+  NOTIF_QUEUE_NAME,
+  OTP_QUEUE_NAME,
+  type DispatchQueueName,
+  type EnqueueRequest,
+} from './dispatch-queue.contract'
 
-export const OTP_QUEUE_NAME = 'kuller-otp-queue'
-export const NOTIF_QUEUE_NAME = 'kuller-notif-queue'
-
-export type DispatchQueueName = 'kuller-otp-queue' | 'kuller-notif-queue'
+export { NOTIF_QUEUE_NAME, OTP_QUEUE_NAME }
+export type { DispatchQueueName, EnqueueRequest }
 
 /** Jobs handed to the consumer per alarm: keeps subrequests < 50/invocation. */
 export const MAX_BATCH_SIZE = 3
@@ -115,12 +119,6 @@ const SELECT_BACKLOG_SQL =
 
 const SELECT_NEXT_RUN_SQL =
   'SELECT MIN(run_after_ms) AS next_ms FROM queued_jobs'
-
-export interface EnqueueRequest {
-  readonly queueName: DispatchQueueName
-  readonly job: DispatchQueueJob
-  readonly delaySeconds?: number
-}
 
 export interface EnqueueResponse {
   readonly id: string

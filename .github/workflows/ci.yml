@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, test and bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck (tsc -b + test project)
+        run: npm run typecheck
+
+      - name: Typecheck test project (no unused locals/parameters)
+        run: npx tsc -p tsconfig.test.json --noEmit --noUnusedLocals --noUnusedParameters
+
+      - name: OpenAPI artifact drift check
+        run: |
+          npm run openapi:generate
+          git diff --exit-code openapi.json
+
+      # Throwaway secrets for this runner only, so @cloudflare/vitest-pool-workers
+      # boots on a clean clone. `wrangler types` is intentionally NOT run: the
+      # committed worker-configuration.d.ts must stay untouched.
+      - name: Create ephemeral .dev.vars
+        run: |
+          otp_enc_key="$(openssl rand -base64 32)"
+          echo "::add-mask::${otp_enc_key}"
+          printf 'OTP_ENC_KEY="%s"\nADMIN_BOOTSTRAP_KEY="%s"\n' "${otp_enc_key}" "ci-dummy-bootstrap-key" > .dev.vars
+
+      - name: Test
+        run: npx vitest run
+
+      - name: Wrangler dry-run (do-alarm profile)
+        run: npx wrangler deploy --env="" --dry-run
+
+      - name: Wrangler dry-run (cf-queues profile)
+        run: npx wrangler deploy --env queues --dry-run
