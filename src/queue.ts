@@ -1,5 +1,8 @@
 /**
- * Cloudflare Queues consumer for `OTP_QUEUE` and `NOTIF_QUEUE` (T15, PRD §5.2).
+ * Dispatch queue consumer (T15, PRD §5.2) for `kuller-otp-queue` and
+ * `kuller-notif-queue`. Batches are delivered by `DispatchQueueDO.alarm()`
+ * (`src/durable-objects/dispatch-queue.do.ts`), which wraps its SQLite rows in
+ * a regular `MessageBatch` with Cloudflare Queues `ack()` / `retry()` semantics.
  *
  * Orchestration only: this module reuses `buildServices()` from the
  * composition root and talks to the modules exclusively through their public
@@ -17,9 +20,9 @@
  *   attempt is recorded as `RETRY_PACED` and the message is retried with the
  *   pacer's `retryAfterSec`. Other active routes are NOT tried in that case;
  *   the message keeps its reservation and is redelivered later.
- * - Retry exhaustion: no dead-letter queue is configured, so a `retry()` on
- *   the last delivery allowed by `max_retries` would silently drop the
- *   message while it is still `PROCESSING` with credits reserved. On that last
+ * - Retry exhaustion: there is no dead-letter queue, so a `retry()` on the
+ *   last delivery allowed by the queue's budget would drop the message while
+ *   it is still `PROCESSING` with credits reserved. On that last
  *   attempt a pacer denial (`PACER_EXHAUSTED`) or an unavailable pacer
  *   (`PACER_UNAVAILABLE`) finalizes the message as `FAILED` instead (scrub +
  *   release + ack).
@@ -85,9 +88,10 @@ const UNEXPECTED_FAILURE_RETRY_SECONDS = 5
 const QUEUE_CONSUMER_PRINCIPAL_API_KEY_ID = 'queue-consumer'
 
 /**
- * Total deliveries per message = `max_retries + 1`, mirroring the consumer
- * config in `wrangler.jsonc` (`kuller-otp-queue`: 3, `kuller-notif-queue`: 5).
- * Keep these in sync when `max_retries` changes.
+ * Total deliveries per message, mirroring `maxAttemptsForQueue` in
+ * `DispatchQueueDO` (`kuller-otp-queue`: 4, `kuller-notif-queue`: 6, i.e. the
+ * Queues `max_retries` of 3 / 5 plus the first delivery). Keep both in sync
+ * when a budget changes.
  */
 const OTP_QUEUE_NAME = 'kuller-otp-queue'
 const NOTIF_QUEUE_NAME = 'kuller-notif-queue'
@@ -1022,7 +1026,7 @@ async function processMessage(
 }
 
 /**
- * Queue consumer entrypoint (PRD §5.2).
+ * Queue consumer entrypoint (PRD §5.2), called by `DispatchQueueDO.alarm()`.
  *
  * `options` exists only so tests can inject a deterministic adapter/clock;
  * production wiring calls `handleQueueBatch(batch, env)` with two arguments.
@@ -1044,13 +1048,14 @@ export async function handleQueueBatch(
 }
 
 /**
- * Alias ready for the T17 composition root:
- * `export default { fetch, queue } satisfies ExportedHandler<Env>`.
- * Fewer parameters than `ExportedHandlerQueueHandler`, so it assigns cleanly.
+ * Cloudflare Queues consumer entrypoint for the managed broker profile
+ * (`QUEUE_DRIVER=cf-queues`, deployed with `wrangler deploy --env queues`).
+ *
+ * The default self-contained profile (`QUEUE_DRIVER=do-alarm`) never receives a
+ * Queues event: `DispatchQueueDO.alarm()` calls `handleQueueBatch` directly
+ * with the same `MessageBatch` contract. Failover, pacer and metrics logic stay
+ * in `handleQueueBatch` and are shared by both entrypoints.
  */
-export function queue(
-  batch: MessageBatch<unknown>,
-  env: Env,
-): Promise<void> {
+export function queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
   return handleQueueBatch(batch, env)
 }

@@ -1,9 +1,12 @@
 /**
  * Production Worker entrypoint (T17).
  *
- * `fetch` serves the Hono application from `src/app.ts`, `queue` consumes
- * `OTP_QUEUE` / `NOTIF_QUEUE` (`src/queue.ts`), and both Durable Object
- * classes (`SenderPacerDO`, `DispatchQueueDO`) are exported by name so their
+ * `fetch` serves the Hono application from `src/app.ts`. Dispatch transport is
+ * selected by `QUEUE_DRIVER`: the default `do-alarm` profile drains each
+ * `DispatchQueueDO` instance (`DISPATCH_QUEUE` binding) from `alarm()` with the
+ * shared consumer in `src/queue.ts`; the `cf-queues` profile
+ * (`wrangler deploy --env queues`) also delivers batches through the `queue`
+ * handler below. Both Durable Object classes are exported by name so their
  * bindings resolve.
  */
 

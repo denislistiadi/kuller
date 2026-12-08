@@ -5,7 +5,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
 
-  // Workers Logs (Free: 200k events/hari, retensi 3 hari)
+  // Workers Logs: structured request events with full head sampling.
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1
@@ -13,10 +13,13 @@
 
   // Plaintext non-secret vars ONLY (secrets wajib via .dev.vars / wrangler secret put)
   "vars": {
-    "ALLOWED_ORIGINS": "http://localhost:3000,http://localhost:5173"
+    "ALLOWED_ORIGINS": "http://localhost:3000,http://localhost:5173",
+    // Default self-contained edge profile: dispatch jobs are stored in the
+    // `DISPATCH_QUEUE` SQLite Durable Object and drained by its alarm.
+    "QUEUE_DRIVER": "do-alarm"
   },
 
-  // D1 Database (Free: 5M read/hari, 100k write/hari, 5 GB)
+  // D1 Database: the single relational store for every module.
   "d1_databases": [
     {
       "binding": "DB",
@@ -27,7 +30,11 @@
     }
   ],
 
-  // Durable Objects (WAJIB new_sqlite_classes untuk Workers Free plan)
+  // Durable Objects: SQLite-backed classes (`new_sqlite_classes`).
+  // DISPATCH_QUEUE is the self-contained dispatch queue: one instance per queue
+  // name (`kuller-otp-queue` / `kuller-notif-queue`), drained by Alarm in
+  // batches of 3 jobs to stay inside the strict edge subrequest budget
+  // (<= 50 subrequests/invocation).
   "durable_objects": {
     "bindings": [
       {
@@ -51,35 +58,6 @@
     }
   ],
 
-  // Cloudflare Queues (Free: 10k ops/hari, retensi fix 24 jam — JANGAN set message_retention_period)
-  // max_batch_size dikunci di 5 agar aman di bawah limit 50 subrequests/invocation pada Workers Free
-  "queues": {
-    "producers": [
-      {
-        "binding": "OTP_QUEUE",
-        "queue": "kuller-otp-queue"
-      },
-      {
-        "binding": "NOTIF_QUEUE",
-        "queue": "kuller-notif-queue"
-      }
-    ],
-    "consumers": [
-      {
-        "queue": "kuller-otp-queue",
-        "max_batch_size": 5,
-        "max_batch_timeout": 1,
-        "max_retries": 3
-      },
-      {
-        "queue": "kuller-notif-queue",
-        "max_batch_size": 5,
-        "max_batch_timeout": 5,
-        "max_retries": 5
-      }
-    ]
-  },
-
   // Workers Rate Limiting Binding (period hanya mendukung 10 atau 60 detik)
   "ratelimits": [
     {
@@ -92,11 +70,87 @@
     }
   ],
 
-  // Workers Analytics Engine (Free: 100k data points/hari)
+  // Workers Analytics Engine: delivery metrics dataset.
   "analytics_engine_datasets": [
     {
       "binding": "METRICS",
       "dataset": "kuller_metrics"
     }
-  ]
+  ],
+
+  // Managed broker profile (`npx wrangler deploy --env queues`).
+  // Named environments do not inherit top-level bindings, so every binding is
+  // redeclared here. `migrations` stays top-level only (Wrangler requirement);
+  // `DispatchQueueDO` remains bound so switching profiles needs no
+  // `deleted_classes` migration and any leftover alarm can still drain.
+  "env": {
+    "queues": {
+      "vars": {
+        "ALLOWED_ORIGINS": "http://localhost:3000,http://localhost:5173",
+        "QUEUE_DRIVER": "cf-queues"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "kuller-db",
+          "database_id": "00000000-0000-0000-0000-000000000000",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "SENDER_PACER",
+            "class_name": "SenderPacerDO"
+          },
+          {
+            "name": "DISPATCH_QUEUE",
+            "class_name": "DispatchQueueDO"
+          }
+        ]
+      },
+      "analytics_engine_datasets": [
+        {
+          "binding": "METRICS",
+          "dataset": "kuller_metrics"
+        }
+      ],
+      "ratelimits": [
+        {
+          "name": "RL",
+          "namespace_id": "1001",
+          "simple": {
+            "limit": 100,
+            "period": 60
+          }
+        }
+      ],
+      "queues": {
+        "producers": [
+          {
+            "binding": "OTP_QUEUE",
+            "queue": "kuller-otp-queue"
+          },
+          {
+            "binding": "NOTIF_QUEUE",
+            "queue": "kuller-notif-queue"
+          }
+        ],
+        "consumers": [
+          {
+            "queue": "kuller-otp-queue",
+            "max_batch_size": 5,
+            "max_batch_timeout": 1,
+            "max_retries": 3
+          },
+          {
+            "queue": "kuller-notif-queue",
+            "max_batch_size": 5,
+            "max_batch_timeout": 5,
+            "max_retries": 5
+          }
+        ]
+      }
+    }
+  }
 }
