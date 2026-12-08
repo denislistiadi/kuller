@@ -145,16 +145,19 @@ There is no HTTP bootstrap endpoint: the first tenant and API key are seeded dir
 | Command | What it runs |
 | --- | --- |
 | `npm run dev` | `wrangler dev` |
-| `npm run types` | `wrangler types` (regenerates `worker-configuration.d.ts`; run after every `wrangler.jsonc` change) |
+| `npm run types` | `wrangler types` (regenerates `worker-configuration.d.ts` from `wrangler.jsonc`; run after every `wrangler.jsonc` change) |
 | `npm run typecheck` | `tsc -b && tsc -p tsconfig.test.json --noEmit` (production declarations + tests, scripts, configs) |
 | `npm run openapi:generate` | `tsx scripts/generate-openapi.ts` (rewrites `openapi.json` deterministically) |
 | `npm run db:generate` | `drizzle-kit generate` (SQL migrations from `src/modules/*/*.tables.ts` into `migrations/`) |
 | `npm run db:migrate:local` | `wrangler d1 migrations apply kuller-db --local` |
-| `npm run db:migrate:remote` | `wrangler d1 migrations apply kuller-db --remote` |
+| `npm run db:migrate:remote` | `wrangler d1 migrations apply kuller-db --remote` (reads `wrangler.jsonc`, i.e. the placeholder `database_id`) |
+| `npm run db:migrate:prod` | `wrangler d1 migrations apply kuller-db --remote -c wrangler.prod.jsonc` (production D1) |
 | `npm test` / `npx vitest run` | Vitest on `@cloudflare/vitest-pool-workers` (real `workerd`, local D1, Durable Objects) |
 | `npm run check` | typecheck + `npx vitest run` + `wrangler deploy --dry-run` for both profiles |
-| `npm run deploy` | `wrangler deploy` (`do-alarm` profile) |
-| `npm run deploy:queues` | `wrangler deploy --env queues` (`cf-queues` profile) |
+| `npm run deploy` | `wrangler deploy` (`do-alarm` profile, `wrangler.jsonc`) |
+| `npm run deploy:queues` | `wrangler deploy --env queues` (`cf-queues` profile, `wrangler.jsonc`) |
+| `npm run deploy:prod` | `wrangler deploy -c wrangler.prod.jsonc --env=""` (`do-alarm` profile, production config) |
+| `npm run deploy:prod:queues` | `wrangler deploy -c wrangler.prod.jsonc --env queues` (`cf-queues` profile, production config) |
 
 Tests apply the real D1 migrations through `applyD1Migrations`, and `vitest.config.ts` injects a fixed test
 `OTP_ENC_KEY` binding.
@@ -169,32 +172,58 @@ committed `worker-configuration.d.ts` is used as-is.
 
 Requires an authenticated Wrangler (`npx wrangler login` or `CLOUDFLARE_API_TOKEN`).
 
-1. **Provision D1:**
+**Two Wrangler configs.** `wrangler.jsonc` is the committed, clean template: it keeps the placeholder
+`database_id` (`00000000-0000-0000-0000-000000000000`) and localhost `ALLOWED_ORIGINS`, and it is the config
+used by local dev, Vitest, `npm run types` and the CI dry-runs. Production values live only in
+`wrangler.prod.jsonc`, a gitignored copy of the template that every `*:prod` script passes through
+`-c wrangler.prod.jsonc`. Never put real IDs or origins into `wrangler.jsonc`.
+
+1. **Create the production config** from the template:
+   ```sh
+   cp wrangler.jsonc wrangler.prod.jsonc
+   ```
+   (PowerShell: `Copy-Item wrangler.jsonc wrangler.prod.jsonc`.)
+2. **Provision D1:**
    ```sh
    npx wrangler d1 create kuller-db
    ```
-   Put the returned `database_id` into **both** `d1_databases` blocks of `wrangler.jsonc` (top level and
-   `env.queues`), then apply the migrations:
+   Put the returned `database_id` into **both** `d1_databases` blocks of `wrangler.prod.jsonc` (top level and
+   `env.queues`), then apply the migrations to the remote database:
    ```sh
-   npm run db:migrate:remote
+   npm run db:migrate:prod
    ```
-2. **Set `ALLOWED_ORIGINS`** in both `vars` blocks of `wrangler.jsonc` (comma-separated exact origins), then
-   run `npx wrangler types` and commit the regenerated `worker-configuration.d.ts`.
-3. **Upload the encryption key:**
+3. **Set `ALLOWED_ORIGINS`** in both `vars` blocks of `wrangler.prod.jsonc` (comma-separated exact origins).
+   `worker-configuration.d.ts` stays generated from `wrangler.jsonc`; do not run `wrangler types` against
+   `wrangler.prod.jsonc` and do not commit types generated from it.
+4. **Upload the encryption key** to the `do-alarm` Worker:
    ```sh
-   npx wrangler secret put OTP_ENC_KEY
+   npx wrangler secret put OTP_ENC_KEY -c wrangler.prod.jsonc --env=""
    ```
-4. **Deploy one profile:**
+5. **Deploy one profile:**
    - `do-alarm` (default, self-contained):
      ```sh
-     npm run deploy
+     npm run deploy:prod
      ```
    - `cf-queues` (managed Cloudflare Queues):
      ```sh
      npx wrangler queues create kuller-otp-queue
      npx wrangler queues create kuller-notif-queue
-     npx wrangler secret put OTP_ENC_KEY --env queues
-     npm run deploy:queues
+     npx wrangler secret put OTP_ENC_KEY -c wrangler.prod.jsonc --env queues
+     npm run deploy:prod:queues
      ```
-     `--env queues` is a separate Worker with its own secrets. Both profiles share `kuller-db`, so use the
-     same `OTP_ENC_KEY` value for both; otherwise existing ciphertext cannot be decrypted.
+     `--env queues` is a separate Worker (`kuller-api-queues`) with its own secrets. Both profiles share
+     `kuller-db`, so use the same `OTP_ENC_KEY` value for both; otherwise existing ciphertext cannot be
+     decrypted.
+6. **Bootstrap the first tenant:** there is no HTTP bootstrap endpoint, so seed `tenants` and `api_keys`
+   (SHA-256 hex `key_hash`) directly into the remote D1, e.g. with
+   `npx wrangler d1 execute kuller-db --remote -c wrangler.prod.jsonc --file seed.sql`
+   (see `seedTenantAndApiKey()` in `test/e2e-otp-flow.test.ts` for the columns). `ADMIN_BOOTSTRAP_KEY` is not
+   read by any runtime code path, so production needs no secret for it.
+
+**Keeping the configs aligned.** `wrangler.prod.jsonc` is not tracked, so every structural change committed to
+`wrangler.jsonc` (bindings, `vars` keys, `compatibility_date`, queue settings, Durable Object `migrations`)
+must be mirrored into `wrangler.prod.jsonc` before the next production deploy; only `database_id` and
+`ALLOWED_ORIGINS` values should differ. Keep the Durable Object `migrations` list identical and append-only in
+both files: `DispatchQueueDO` stays bound in both profiles and its `v2` migration stays top-level, so switching
+between `npm run deploy:prod` and `npm run deploy:prod:queues` never needs a `deleted_classes` migration and any
+leftover alarm can still drain.
