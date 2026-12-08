@@ -20,3 +20,5 @@ Thumbs.db
 
 .opencode
 docs/
+
+wrangler.prod.jsonc
