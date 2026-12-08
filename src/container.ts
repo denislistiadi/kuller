@@ -15,13 +15,13 @@
 
 import { drizzle } from 'drizzle-orm/d1'
 
+import type { DispatchQueueDO } from './durable-objects/dispatch-queue.do'
 import {
   NOTIF_QUEUE_NAME,
   OTP_QUEUE_NAME,
-  type DispatchQueueDO,
   type DispatchQueueName,
   type EnqueueRequest,
-} from './durable-objects/dispatch-queue.do'
+} from './durable-objects/dispatch-queue.contract'
 import type { Services } from './env'
 import {
   ChannelsService,

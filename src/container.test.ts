@@ -19,7 +19,7 @@ import {
   buildServices,
   resolveQueuePublisher,
 } from './container'
-import { OTP_QUEUE_NAME } from './durable-objects/dispatch-queue.do'
+import { OTP_QUEUE_NAME } from './durable-objects/dispatch-queue.contract'
 import { ChannelsService } from './modules/channels'
 import { DispatchService, type DispatchQueueJob } from './modules/dispatch'
 import { IdentityService } from './modules/identity'

@@ -40,6 +40,10 @@
  */
 
 import { buildServices } from './container'
+import {
+  NOTIF_QUEUE_NAME,
+  OTP_QUEUE_NAME,
+} from './durable-objects/dispatch-queue.contract'
 import type {
   AcquireDenialReason,
   AcquireResponse,
@@ -93,8 +97,6 @@ const QUEUE_CONSUMER_PRINCIPAL_API_KEY_ID = 'queue-consumer'
  * Queues `max_retries` of 3 / 5 plus the first delivery). Keep both in sync
  * when a budget changes.
  */
-const OTP_QUEUE_NAME = 'kuller-otp-queue'
-const NOTIF_QUEUE_NAME = 'kuller-notif-queue'
 const OTP_QUEUE_MAX_ATTEMPTS = 4
 const NOTIF_QUEUE_MAX_ATTEMPTS = 6
 /** Unknown queue names (preview/staging) use the stricter OTP budget. */
