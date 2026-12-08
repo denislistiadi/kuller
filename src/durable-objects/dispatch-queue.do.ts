@@ -40,11 +40,20 @@ import {
   NOTIF_QUEUE_NAME,
   OTP_QUEUE_NAME,
   type DispatchQueueName,
+  type DispatchQueueStatus,
   type EnqueueRequest,
+  type EnqueueResponse,
 } from './dispatch-queue.contract'
 
+// Re-exported so existing importers of this module keep working; new
+// runtime-free code should import from `./dispatch-queue.contract` instead.
 export { NOTIF_QUEUE_NAME, OTP_QUEUE_NAME }
-export type { DispatchQueueName, EnqueueRequest }
+export type {
+  DispatchQueueName,
+  DispatchQueueStatus,
+  EnqueueRequest,
+  EnqueueResponse,
+}
 
 /** Jobs handed to the consumer per alarm: keeps subrequests < 50/invocation. */
 export const MAX_BATCH_SIZE = 3
@@ -119,16 +128,6 @@ const SELECT_BACKLOG_SQL =
 
 const SELECT_NEXT_RUN_SQL =
   'SELECT MIN(run_after_ms) AS next_ms FROM queued_jobs'
-
-export interface EnqueueResponse {
-  readonly id: string
-  readonly scheduledAtMs: number
-}
-
-export interface DispatchQueueStatus {
-  readonly pendingCount: number
-  readonly nextRunAfterMs: number | null
-}
 
 type SqlRow = Record<string, SqlStorageValue>
 
