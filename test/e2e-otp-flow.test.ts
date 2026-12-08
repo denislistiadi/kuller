@@ -9,9 +9,11 @@
  * local D1 database migrated by `applyD1Migrations`.
  *
  * Only three seams are replaced, all at the edge of the system:
- * - `OTP_QUEUE`: a recording producer, so Miniflare never auto-delivers the job
- *   to the `src/index.ts` consumer in the background while this test runs the
- *   consumer explicitly (deterministic, no race).
+ * - `DISPATCH_QUEUE`: a thin wrapper over the real namespace whose stubs
+ *   intercept `POST /enqueue` and only record it, so no `DispatchQueueDO` row
+ *   is written and no alarm is armed. Miniflare therefore never runs the
+ *   consumer in the background while this test runs it explicitly
+ *   (deterministic, no race).
  * - `METRICS`: a recording Analytics Engine dataset.
  * - `globalThis.fetch`: answers ONLY `POST https://hooks.example.com/email`
  *   (the `email_webhook` receiver) and rejects any other outbound call.
@@ -24,6 +26,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import committedOpenApi from '../openapi.json'
 import { app, openApiConfig, routes } from '../src/app'
+import {
+  OTP_QUEUE_NAME,
+  type DispatchQueueDO,
+} from '../src/durable-objects/dispatch-queue.do'
 import { handleQueueBatch } from '../src/queue'
 import type { Permission } from '../src/shared/authz'
 import { sha256Hex } from '../src/shared/crypto'
@@ -60,7 +66,7 @@ const EMAIL_WEBHOOK_URL = 'https://hooks.example.com/email'
 const EMAIL_WEBHOOK_BEARER = 'e2e-webhook-bearer-secret'
 const EMAIL_PROVIDER_MESSAGE_ID = 'email_e2e_ok_1'
 
-const OTP_QUEUE_NAME = 'kuller-otp-queue'
+const DISPATCH_QUEUE_ENQUEUE_URL = 'https://dispatch-queue.internal/enqueue'
 
 /** Values that must never appear in logs, metrics or queue payloads. */
 const SECRET_VALUES = [
@@ -145,37 +151,70 @@ async function seedTenantAndApiKey(): Promise<void> {
 // Edge recorders (created per test, never at module scope)
 // ---------------------------------------------------------------------------
 
-interface QueueRecorder {
-  readonly queue: Queue
-  readonly sent: unknown[]
+interface RecordedEnqueue {
+  readonly stubName: string
+  readonly method: string
+  readonly url: string
+  readonly body: unknown
+}
+
+interface DispatchQueueRecorder {
+  readonly namespace: DurableObjectNamespace<DispatchQueueDO>
+  readonly enqueued: RecordedEnqueue[]
 }
 
 /**
- * Producer that only records bodies. `structuredClone` mirrors the
- * serialization a real Cloudflare Queue applies to every message.
+ * Wraps the real `DISPATCH_QUEUE` namespace. `getByName()` still resolves the
+ * real stub, but that stub's `fetch` answers `POST /enqueue` itself with the
+ * DO's `202 { id, scheduledAtMs }` receipt and records the parsed body; any
+ * other call fails loudly. `Proxy<T>` keeps the binding type without a cast.
  */
-function createQueueRecorder(): QueueRecorder {
-  const sent: unknown[] = []
-  const metrics = (): QueueSendMetrics => ({
-    backlogCount: sent.length,
-    backlogBytes: 0,
+function createDispatchQueueRecorder(
+  real: DurableObjectNamespace<DispatchQueueDO>,
+): DispatchQueueRecorder {
+  const enqueued: RecordedEnqueue[] = []
+
+  const interceptFor =
+    (stubName: string) =>
+    async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const request = new Request(input, init)
+      if (request.method !== 'POST' || request.url !== DISPATCH_QUEUE_ENQUEUE_URL) {
+        throw new Error(
+          `Unexpected DISPATCH_QUEUE call: ${request.method} ${request.url}`,
+        )
+      }
+
+      const body: unknown = await request.json()
+      enqueued.push({ stubName, method: request.method, url: request.url, body })
+
+      return new Response(
+        JSON.stringify({ id: crypto.randomUUID(), scheduledAtMs: Date.now() }),
+        { status: 202, headers: { 'content-type': 'application/json' } },
+      )
+    }
+
+  const wrapStub = (
+    stub: DurableObjectStub<DispatchQueueDO>,
+    stubName: string,
+  ): DurableObjectStub<DispatchQueueDO> =>
+    new Proxy(stub, {
+      get: (target, property) =>
+        property === 'fetch' ? interceptFor(stubName) : Reflect.get(target, property),
+    })
+
+  const namespace = new Proxy(real, {
+    get: (target, property) => {
+      if (property === 'getByName') {
+        return (name: string): DurableObjectStub<DispatchQueueDO> =>
+          wrapStub(target.getByName(name), name)
+      }
+
+      const value: unknown = Reflect.get(target, property)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
   })
 
-  const queue: Queue = {
-    metrics: async (): Promise<QueueMetrics> => metrics(),
-    send: async (message: unknown): Promise<QueueSendResponse> => {
-      sent.push(structuredClone(message))
-      return { metadata: { metrics: metrics() } }
-    },
-    sendBatch: async (
-      messages: Iterable<MessageSendRequest>,
-    ): Promise<QueueSendBatchResponse> => {
-      for (const message of messages) sent.push(structuredClone(message.body))
-      return { metadata: { metrics: metrics() } }
-    },
-  }
-
-  return { queue, sent }
+  return { namespace, enqueued }
 }
 
 interface MetricsRecorder {
@@ -374,14 +413,14 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
   it('delivers through the fallback provider with zero plaintext leakage', async () => {
     const logLines = captureConsole()
     const outbound = interceptOutboundFetch()
-    const otpQueue = createQueueRecorder()
+    const dispatchQueue = createDispatchQueueRecorder(env.DISPATCH_QUEUE)
     const metrics = createMetricsRecorder()
 
-    // Real D1, SENDER_PACER, OTP_ENC_KEY and ALLOWED_ORIGINS; only the queue
-    // producer and the metrics dataset are recorders.
+    // Real D1, SENDER_PACER, OTP_ENC_KEY and ALLOWED_ORIGINS; only the
+    // dispatch queue enqueue and the metrics dataset are recorders.
     const testEnv: Env = {
       ...env,
-      OTP_QUEUE: otpQueue.queue,
+      DISPATCH_QUEUE: dispatchQueue.namespace,
       METRICS: metrics.dataset,
     }
 
@@ -449,15 +488,28 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
 
     await expectBalance(testEnv, { availableCredits: 4, reservedCredits: 1 })
 
-    expect(otpQueue.sent).toHaveLength(1)
-    const job = otpQueue.sent[0]
-    expect(job).toMatchObject({
-      tenantId: TENANT_ID,
-      messageId,
-      purpose: 'otp',
-      routeIndex: 0,
+    expect(dispatchQueue.enqueued).toHaveLength(1)
+    const enqueue = dispatchQueue.enqueued[0]
+    if (enqueue === undefined) throw new Error('Job was not enqueued')
+    expect(enqueue).toMatchObject({
+      stubName: OTP_QUEUE_NAME,
+      method: 'POST',
+      url: DISPATCH_QUEUE_ENQUEUE_URL,
     })
-    expectNoSecrets('queued job', JSON.stringify(otpQueue.sent))
+    // Ids and failover metadata only: no recipient, code or ciphertext.
+    expect(enqueue.body).toEqual({
+      queueName: OTP_QUEUE_NAME,
+      job: {
+        tenantId: TENANT_ID,
+        messageId,
+        purpose: 'otp',
+        routeIndex: 0,
+        requestId: expect.any(String),
+      },
+    })
+    if (!isRecord(enqueue.body)) throw new Error('Enqueue body must be JSON')
+    const job = enqueue.body['job']
+    expectNoSecrets('queued job', JSON.stringify(dispatchQueue.enqueued))
 
     // 5) Identical retry: stored 202 replayed, no new reservation or job.
     const replay = await sendOtp(testEnv)
@@ -466,7 +518,7 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
     expect(await replay.json()).toEqual(acceptedBody)
 
     await expectBalance(testEnv, { availableCredits: 4, reservedCredits: 1 })
-    expect(otpQueue.sent).toHaveLength(1)
+    expect(dispatchQueue.enqueued).toHaveLength(1)
 
     // 6) Run the real consumer on the recorded job.
     const { message, state } = createQueueMessage(job)
@@ -563,7 +615,7 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
     ).toBe(true)
     expectNoSecrets('console output', logLines.join('\n'))
     expectNoSecrets('metrics', JSON.stringify(metrics.points))
-    expectNoSecrets('queue payloads', JSON.stringify(otpQueue.sent))
+    expectNoSecrets('queue payloads', JSON.stringify(dispatchQueue.enqueued))
   })
 })
 

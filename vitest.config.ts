@@ -11,7 +11,8 @@ export default defineWorkersConfig(async () => {
       poolOptions: {
         workers: {
           // `main` comes from `wrangler.jsonc` (`src/index.ts`), the real
-          // composition root that exports `fetch`, `queue` and `SenderPacerDO`.
+          // composition root that exports `fetch`, the optional `queue`
+          // handler and the `SenderPacerDO` / `DispatchQueueDO` classes.
           wrangler: {
             configPath: './wrangler.jsonc',
           },
