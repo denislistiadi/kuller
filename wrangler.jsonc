@@ -4,6 +4,7 @@
   "name": "kuller-api",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["fetch_redirect_error"],
 
   // Workers Logs: structured request events with full head sampling.
   "observability": {
