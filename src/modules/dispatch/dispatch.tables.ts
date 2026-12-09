@@ -71,6 +71,7 @@ export const DISPATCH_PROVIDER_TYPES = [
   'fonnte',
   'waba',
   'email_webhook',
+  'waha',
 ] as const
 export type DispatchProviderType = (typeof DISPATCH_PROVIDER_TYPES)[number]
 
@@ -164,7 +165,7 @@ export const deliveryAttempts = sqliteTable(
     ),
     check(
       'delivery_attempts_provider_type_valid',
-      sql`${table.providerType} IN ('mock_wa', 'fonnte', 'waba', 'email_webhook')`,
+      sql`${table.providerType} IN ('mock_wa', 'fonnte', 'waba', 'email_webhook', 'waha')`,
     ),
     check(
       'delivery_attempts_status_valid',
