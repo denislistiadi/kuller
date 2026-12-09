@@ -13,11 +13,23 @@
  *   guard) plus a header-safe optional bearer token.
  * - `mock_wa`: `{ simulate? }` restricted to the adapter's simulation modes.
  * - `waba`: arbitrary JSON object (no adapter in this milestone).
+ * - `waha`: `{ baseUrl, apiKey, session? }`, public `https://` base URL only
+ *   (same SSRF guard, no credentials/query/fragment), header-safe API key and
+ *   a session name defaulting to `"default"`.
  */
 
 import { z } from '@hono/zod-openapi'
 
-import { isHeaderSafeToken, parsePublicHttpsUrl } from './adapters/types'
+import {
+  isHeaderSafeToken,
+  parsePublicHttpsBaseUrl,
+  parsePublicHttpsUrl,
+} from './adapters/types'
+import {
+  WAHA_DEFAULT_SESSION,
+  WAHA_MAX_API_KEY_LENGTH,
+  WAHA_MAX_SESSION_LENGTH,
+} from './adapters/waha.adapter'
 import type {
   ChannelPurpose,
   ChannelRouteRecord,
@@ -98,6 +110,37 @@ const emailWebhookCredentialsSchema = z.strictObject({
     .describe('Optional bearer token forwarded to the receiver.'),
 })
 
+const wahaCredentialsSchema = z.strictObject({
+  baseUrl: z
+    .string()
+    .trim()
+    .min(1)
+    .max(MAX_URL_LENGTH)
+    .refine(
+      (value) => parsePublicHttpsBaseUrl(value) !== null,
+      'Base URL must be a public https:// origin without credentials, query or fragment',
+    )
+    .describe(
+      'Public base URL of the WAHA instance; https:// is required, e.g. https://waha.example.com. Private or internal hosts, embedded credentials, query strings and fragments are rejected.',
+    ),
+  apiKey: z
+    .string()
+    .min(1)
+    .max(WAHA_MAX_API_KEY_LENGTH)
+    .refine(
+      (value) => isHeaderSafeToken(value, WAHA_MAX_API_KEY_LENGTH),
+      'API key must be a header-safe printable ASCII value',
+    )
+    .describe('WAHA API key sent as the X-Api-Key header.'),
+  session: z
+    .string()
+    .trim()
+    .min(1)
+    .max(WAHA_MAX_SESSION_LENGTH)
+    .default(WAHA_DEFAULT_SESSION)
+    .describe('WAHA session name used to send messages.'),
+})
+
 const wabaCredentialsSchema = z
   .record(z.string(), z.unknown())
   .refine(
@@ -155,6 +198,11 @@ export const createSenderRequestSchema = z
       ...senderBaseShape,
       providerType: z.literal('email_webhook'),
       credentials: emailWebhookCredentialsSchema,
+    }),
+    z.strictObject({
+      ...senderBaseShape,
+      providerType: z.literal('waha'),
+      credentials: wahaCredentialsSchema,
     }),
     z.strictObject({
       ...senderBaseShape,

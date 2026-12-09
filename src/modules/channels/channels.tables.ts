@@ -20,6 +20,7 @@ export const PROVIDER_TYPES = [
   'fonnte',
   'waba',
   'email_webhook',
+  'waha',
 ] as const
 export type ProviderType = (typeof PROVIDER_TYPES)[number]
 

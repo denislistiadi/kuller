@@ -48,6 +48,24 @@ It is made of five domain modules under `src/modules/<name>/`:
     (`ALLOWED_ORIGINS`, never `*`) → 100 KiB body limit → IP rate limit (`CF-Connecting-IP`) → services
     (`/v1/*`, `/webhooks/*`) → API key authentication (`/v1/*`) → per-principal rate limit (`/v1/*`).
 
+### Provider adapters
+
+`POST /v1/channels/senders` accepts five `providerType` values. Credentials are validated per provider,
+encrypted before storage, and never returned by the API.
+
+| Provider | Credentials | Outbound behavior |
+| --- | --- | --- |
+| `mock_wa` | `{ simulate?: 'success' \| 'failure' \| 'rate_limit' \| 'timeout' }` | In-memory simulation; no network call. |
+| `fonnte` | `{ token }` | `POST https://api.fonnte.com/send` with the token as `Authorization`. |
+| `email_webhook` | `{ url, bearerToken? }` | JSON payload to a public HTTPS endpoint, optional bearer token. |
+| `waha` | `{ baseUrl, apiKey, session? }` | `POST {baseUrl}/api/sendText` with `X-Api-Key`; `baseUrl` must be public HTTPS, `session` defaults to `default`. |
+| `waba` | Any JSON object | No adapter yet: `PROVIDER_NOT_IMPLEMENTED` (non-retryable, fails over). |
+
+WAHA recipients may be a phone number (`+62812...`, normalized to `<digits>@c.us`) or a supported JID
+(`@c.us`, `@s.whatsapp.net`, `@lid`). `429` puts the sender in cooldown and fails over; `401`/`403` are
+permanent `INVALID_CREDENTIALS`; `5xx`, timeouts and network errors are retryable. Inbound WAHA webhooks are
+not wired: `/webhooks/inbound/{provider}` still covers `mock_wa`, `fonnte`, `waba` and `email_webhook` only.
+
 ## Pluggable Queue Driver (`QUEUE_DRIVER`)
 
 The dispatch transport is selected by the `QUEUE_DRIVER` var through `resolveQueuePublisher()` in

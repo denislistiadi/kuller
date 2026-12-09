@@ -43,6 +43,13 @@
       "when": 1796632142908,
       "tag": "0005_lively_naoko",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796789068514,
+      "tag": "0006_jittery_stranger",
+      "breakpoints": true
     }
   ]
 }
