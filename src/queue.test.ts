@@ -23,15 +23,17 @@ import {
   dispatchPayloadAad,
   dispatchRecipientAad,
 } from './modules/dispatch'
-import type {
-  ProviderAdapter,
-  ProviderMessageRequest,
-  ProviderSendResult,
+import {
+  createProviderAdapter,
+  type ProviderAdapter,
+  type ProviderMessageRequest,
+  type ProviderSendResult,
 } from './modules/channels'
 import {
   handleQueueBatch,
   type QueueHandlerOptions,
 } from './queue'
+import type { FetchImplementation } from './shared/http'
 import type { Logger } from './shared/log'
 
 const OTP_TO = '+628123456789'
@@ -215,6 +217,7 @@ interface SeedSenderInput {
   readonly id: string
   readonly tenantId: string
   readonly credentials: unknown
+  readonly providerType?: 'mock_wa' | 'waha'
   readonly baseDelayMs?: number
   readonly jitterMs?: number
   readonly dailyCap?: number
@@ -234,7 +237,7 @@ async function seedSender(input: SeedSenderInput): Promise<void> {
       input.id,
       input.tenantId,
       `Sender ${input.id}`,
-      'mock_wa',
+      input.providerType ?? 'mock_wa',
       SENDER_IDENTIFIER,
       credentialsEnc,
       input.baseDelayMs ?? 0,
@@ -1132,6 +1135,349 @@ describe('queue consumer (T15)', () => {
     const primaryStatus = await readPacerStatus(primaryId)
     expect(primaryStatus.cooldownUntilMs).toBeGreaterThan(0)
     expect(primaryStatus.cooldownUntilMs).toBeGreaterThan(Date.now())
+  })
+
+  // -------------------------------------------------------------------------
+  // 2b. WAHA provider (real adapter, mocked HTTP)
+  // -------------------------------------------------------------------------
+
+  describe('waha sender', () => {
+    const WAHA_API_KEY = 'waha-queue-secret-api-key'
+    const WAHA_CREDENTIALS = {
+      baseUrl: 'https://waha.example.com/',
+      apiKey: WAHA_API_KEY,
+    }
+
+    interface WahaCall {
+      readonly url: string
+      readonly apiKey: string | null
+      readonly body: Record<string, unknown>
+    }
+
+    /**
+     * Production adapters from the real registry; only WAHA's outbound HTTP is
+     * replaced. `mock_wa` routes keep the in-memory adapter.
+     */
+    function wahaHttp(responder: () => Response | Promise<Response>): {
+      readonly options: QueueHandlerOptions
+      readonly calls: WahaCall[]
+    } {
+      const calls: WahaCall[] = []
+      const fetchImpl: FetchImplementation = async (input, init) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}'
+        const parsed: unknown = JSON.parse(rawBody)
+        calls.push({
+          url,
+          apiKey: new Headers(init?.headers).get('x-api-key'),
+          body: isRecord(parsed) ? parsed : {},
+        })
+        return responder()
+      }
+
+      return {
+        options: {
+          createAdapter: (providerType) =>
+            createProviderAdapter(providerType, { fetchImpl }),
+        },
+        calls,
+      }
+    }
+
+    async function seedWahaFailoverPair(input: {
+      readonly tenantId: string
+      readonly wahaId: string
+      readonly fallbackId: string
+      readonly messageId: string
+    }): Promise<void> {
+      await seedTenant(input.tenantId, 5)
+      await seedSender({
+        id: input.wahaId,
+        tenantId: input.tenantId,
+        providerType: 'waha',
+        credentials: WAHA_CREDENTIALS,
+      })
+      await seedSender({
+        id: input.fallbackId,
+        tenantId: input.tenantId,
+        credentials: { simulate: 'success' },
+      })
+      await seedRoute({
+        id: `${input.wahaId}-route`,
+        tenantId: input.tenantId,
+        purpose: 'otp',
+        priority: 1,
+        senderId: input.wahaId,
+      })
+      await seedRoute({
+        id: `${input.fallbackId}-route`,
+        tenantId: input.tenantId,
+        purpose: 'otp',
+        priority: 2,
+        senderId: input.fallbackId,
+      })
+      await seedMessage({
+        messageId: input.messageId,
+        tenantId: input.tenantId,
+        purpose: 'otp',
+        recipient: OTP_TO,
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+      })
+    }
+
+    function expectNoSecretsInLogs(lines: readonly CapturedLogLine[]): void {
+      const serialized = JSON.stringify(lines)
+      expect(serialized).not.toContain(WAHA_API_KEY)
+      expect(serialized).not.toContain('waha.example.com')
+      expect(serialized).not.toContain(OTP_TO)
+      expect(serialized).not.toContain('628123456789')
+      expect(serialized).not.toContain(OTP_CODE)
+    }
+
+    it('delivers an OTP through a waha primary and records provider_type waha', async () => {
+      const tenantId = 'ten_queue_waha_success'
+      const senderId = 'sender-queue-waha-success'
+      const messageId = 'msg-queue-waha-success'
+      const metrics = withMetricsRecorder()
+      const lines = captureStructuredLogs()
+      const http = wahaHttp(
+        () =>
+          new Response(
+            JSON.stringify({
+              id: { _serialized: 'true_628123456789@c.us_3EB0QUEUE0001' },
+            }),
+            { status: 201, headers: JSON_HEADERS },
+          ),
+      )
+
+      await seedTenant(tenantId, 5)
+      await seedSender({
+        id: senderId,
+        tenantId,
+        providerType: 'waha',
+        credentials: WAHA_CREDENTIALS,
+      })
+      await seedRoute({
+        id: 'route-queue-waha-success',
+        tenantId,
+        purpose: 'otp',
+        priority: 1,
+        senderId,
+      })
+      await seedMessage({
+        messageId,
+        tenantId,
+        purpose: 'otp',
+        recipient: OTP_TO,
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+      })
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+      )
+
+      await handleQueueBatch(createBatch([message]), metrics.env, http.options)
+
+      assertAcked(state)
+
+      expect(http.calls).toHaveLength(1)
+      const call = http.calls[0]
+      expect(call?.url).toBe('https://waha.example.com/api/sendText')
+      expect(call?.apiKey).toBe(WAHA_API_KEY)
+      expect(call?.body['session']).toBe('default')
+      expect(call?.body['chatId']).toBe('628123456789@c.us')
+      expect(String(call?.body['text'])).toContain(OTP_CODE)
+
+      const stored = await readMessage(messageId)
+      expect(stored?.status).toBe('SENT')
+      // No PII at rest: the serialized id's recipient JID is never persisted.
+      expect(stored?.provider_message_id).toBe('3EB0QUEUE0001')
+      expect(stored?.active_sender_id).toBe(senderId)
+      expect(stored?.payload_enc).toBeNull()
+      expect(stored?.recipient_enc).toBeNull()
+
+      const attempts = await readAttempts(messageId)
+      expect(attempts).toHaveLength(1)
+      expect(attempts[0]).toMatchObject({
+        attempt_no: 1,
+        sender_id: senderId,
+        provider_type: 'waha',
+        status: 'SUCCESS',
+        error_summary: null,
+      })
+
+      expect(await readWallet(tenantId)).toEqual({
+        available_credits: 4,
+        reserved_credits: 0,
+      })
+      expect(metrics.points[0]?.blobs).toEqual([tenantId, 'otp', 'waha', 'SENT'])
+      expectNoSecretsInLogs(lines)
+    })
+
+    it.each([
+      { status: 401, reason: 'INVALID_CREDENTIALS', label: 'wrong API key' },
+      { status: 422, reason: 'PROVIDER_REJECTED', label: 'session not WORKING' },
+      { status: 404, reason: 'PROVIDER_REJECTED', label: 'unknown session' },
+    ])(
+      'fails over from a waha primary answering $status ($label) without cooldown',
+      async ({ status, reason }) => {
+        const tenantId = `ten_queue_waha_${status}`
+        const wahaId = `sender-queue-waha-${status}`
+        const fallbackId = `sender-queue-waha-${status}-fallback`
+        const messageId = `msg-queue-waha-${status}`
+        const lines = captureStructuredLogs()
+        const http = wahaHttp(
+          () =>
+            new Response(
+              JSON.stringify({
+                error: `rejected key=${WAHA_API_KEY} chat=628123456789@c.us`,
+              }),
+              { status, headers: JSON_HEADERS },
+            ),
+        )
+
+        await seedWahaFailoverPair({ tenantId, wahaId, fallbackId, messageId })
+
+        const { message, state } = createFakeMessage(
+          messageJob({ tenantId, messageId }),
+        )
+
+        await handleQueueBatch(createBatch([message]), env, http.options)
+
+        assertAcked(state)
+        expect(http.calls).toHaveLength(1)
+
+        const stored = await readMessage(messageId)
+        expect(stored?.status).toBe('SENT')
+        expect(stored?.active_sender_id).toBe(fallbackId)
+        expect(stored?.provider_message_id).toMatch(/^mock_/)
+
+        const attempts = await readAttempts(messageId)
+        expect(attempts).toHaveLength(2)
+        expect(attempts[0]).toMatchObject({
+          attempt_no: 1,
+          sender_id: wahaId,
+          provider_type: 'waha',
+          status: 'FAILED_PROVIDER',
+          error_summary: reason,
+        })
+        expect(attempts[1]).toMatchObject({
+          attempt_no: 2,
+          sender_id: fallbackId,
+          provider_type: 'mock_wa',
+          status: 'SUCCESS',
+        })
+
+        // A permanent rejection is not a rate limit: no pacer cooldown.
+        const wahaPacer = await readPacerStatus(wahaId)
+        expect(wahaPacer.cooldownUntilMs).toBe(0)
+
+        expect(await readWallet(tenantId)).toEqual({
+          available_credits: 4,
+          reserved_credits: 0,
+        })
+        expectNoSecretsInLogs(lines)
+      },
+    )
+
+    it('puts a waha sender answering 429 into cooldown and fails over', async () => {
+      const tenantId = 'ten_queue_waha_429'
+      const wahaId = 'sender-queue-waha-429'
+      const fallbackId = 'sender-queue-waha-429-fallback'
+      const messageId = 'msg-queue-waha-429'
+      const http = wahaHttp(
+        () =>
+          new Response('too many requests', {
+            status: 429,
+            headers: { 'retry-after': '30' },
+          }),
+      )
+
+      await seedWahaFailoverPair({ tenantId, wahaId, fallbackId, messageId })
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+      )
+
+      await handleQueueBatch(createBatch([message]), env, http.options)
+
+      assertAcked(state)
+
+      const stored = await readMessage(messageId)
+      expect(stored?.status).toBe('SENT')
+      expect(stored?.active_sender_id).toBe(fallbackId)
+
+      const attempts = await readAttempts(messageId)
+      expect(attempts[0]).toMatchObject({
+        sender_id: wahaId,
+        provider_type: 'waha',
+        status: 'FAILED_PROVIDER',
+        error_summary: 'RATE_LIMITED',
+      })
+
+      const wahaPacer = await readPacerStatus(wahaId)
+      expect(wahaPacer.cooldownUntilMs).toBeGreaterThan(Date.now())
+    })
+
+    it.each([
+      {
+        label: '503',
+        respond: (): Response => new Response('unavailable', { status: 503 }),
+        attemptStatus: 'FAILED_PROVIDER',
+        reason: 'PROVIDER_SERVER_ERROR',
+      },
+      {
+        label: 'network timeout',
+        respond: (): Response => {
+          throw new DOMException('The operation timed out', 'TimeoutError')
+        },
+        attemptStatus: 'TIMEOUT',
+        reason: 'TIMEOUT',
+      },
+    ])(
+      'fails over from a waha primary on a retryable $label',
+      async ({ label, respond, attemptStatus, reason }) => {
+        const slug = label.replace(/\W+/g, '-')
+        const tenantId = `ten_queue_waha_${slug}`
+        const wahaId = `sender-queue-waha-${slug}`
+        const fallbackId = `sender-queue-waha-${slug}-fallback`
+        const messageId = `msg-queue-waha-${slug}`
+        const http = wahaHttp(respond)
+
+        await seedWahaFailoverPair({ tenantId, wahaId, fallbackId, messageId })
+
+        const { message, state } = createFakeMessage(
+          messageJob({ tenantId, messageId }),
+        )
+
+        await handleQueueBatch(createBatch([message]), env, http.options)
+
+        assertAcked(state)
+
+        const stored = await readMessage(messageId)
+        expect(stored?.status).toBe('SENT')
+        expect(stored?.active_sender_id).toBe(fallbackId)
+
+        const attempts = await readAttempts(messageId)
+        expect(attempts).toHaveLength(2)
+        expect(attempts[0]).toMatchObject({
+          sender_id: wahaId,
+          provider_type: 'waha',
+          status: attemptStatus,
+          error_summary: reason,
+        })
+
+        const wahaPacer = await readPacerStatus(wahaId)
+        expect(wahaPacer.cooldownUntilMs).toBe(0)
+      },
+    )
   })
 
   // -------------------------------------------------------------------------

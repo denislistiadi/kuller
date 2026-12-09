@@ -35,6 +35,8 @@ import { EmailWebhookAdapter } from './adapters/email-webhook.adapter'
 import { FonnteAdapter } from './adapters/fonnte.adapter'
 import { MockWaAdapter } from './adapters/mock-wa.adapter'
 import { createProviderAdapter } from './adapters/registry'
+import { parsePublicHttpsBaseUrl } from './adapters/types'
+import { toWahaChatId, WahaAdapter } from './adapters/waha.adapter'
 import type {
   ProviderFailureReason,
   ProviderMessageRequest,
@@ -1103,8 +1105,498 @@ describe('EmailWebhookAdapter (unit)', () => {
   })
 })
 
+describe('WahaAdapter (unit)', () => {
+  const WAHA_BASE_URL = 'https://waha.example.com'
+  const WAHA_API_KEY = 'waha-api-key-must-not-leak'
+  const WAHA_TO = '+628123456789'
+  const WAHA_TEXT = 'Your OTP is 918273'
+
+  function wahaRequest(
+    overrides: Partial<ProviderMessageRequest> = {},
+  ): ProviderMessageRequest {
+    return providerRequest({
+      to: WAHA_TO,
+      text: WAHA_TEXT,
+      credentials: { baseUrl: WAHA_BASE_URL, apiKey: WAHA_API_KEY },
+      ...overrides,
+    })
+  }
+
+  function callUrl(call: FetchCall): string {
+    const input = call.input
+    if (typeof input === 'string') return input
+    if (input instanceof URL) return input.toString()
+    return input.url
+  }
+
+  function expectNoLeak(result: unknown, extra: readonly string[] = []): void {
+    const serialized = JSON.stringify(result)
+    for (const secret of [
+      WAHA_API_KEY,
+      WAHA_TO,
+      '628123456789',
+      WAHA_TEXT,
+      '918273',
+      'waha.example.com',
+      ...extra,
+    ]) {
+      expect(serialized).not.toContain(secret)
+    }
+  }
+
+  it('POSTs session, chatId and text to {baseUrl}/api/sendText with X-Api-Key', async () => {
+    const harness = createFetchHarness(() =>
+      jsonResponse(
+        {
+          id: {
+            fromMe: true,
+            remote: '628123456789@c.us',
+            id: '3EB0C767D26A1D5A1B2C',
+            _serialized: 'true_628123456789@c.us_3EB0C767D26A1D5A1B2C',
+          },
+        },
+        201,
+      ),
+    )
+    const adapter = new WahaAdapter({ fetchImpl: harness.fetchImpl })
+
+    const result = await adapter.send(
+      wahaRequest({
+        credentials: {
+          baseUrl: `${WAHA_BASE_URL}/`,
+          apiKey: WAHA_API_KEY,
+          session: 'otp-session',
+        },
+        requestId: 'req-waha',
+      }),
+    )
+
+    expect(result).toMatchObject({
+      ok: true,
+      providerMessageId: '3EB0C767D26A1D5A1B2C',
+    })
+
+    expect(harness.calls).toHaveLength(1)
+    const call = firstCall(harness)
+    expect(callUrl(call)).toBe('https://waha.example.com/api/sendText')
+    expect(call.init?.method).toBe('POST')
+    expect(call.init?.redirect).toBe('error')
+    expect(getHeader(call, 'x-api-key')).toBe(WAHA_API_KEY)
+    expect(getHeader(call, 'content-type')).toBe('application/json')
+    expect(getHeader(call, 'accept')).toBe('application/json')
+    expect(getHeader(call, 'authorization')).toBeNull()
+    expect(getHeader(call, 'x-request-id')).toBe('req-waha')
+    expect(getHeader(call, 'traceparent')).toBe(TRACEPARENT)
+    expect(call.init?.signal).toBeInstanceOf(AbortSignal)
+
+    expect(parseJsonRecord(getBodyText(call))).toEqual({
+      session: 'otp-session',
+      chatId: '628123456789@c.us',
+      text: WAHA_TEXT,
+    })
+  })
+
+  it('stores only the bare key id from id._serialized, never the recipient JID', async () => {
+    const harness = createFetchHarness(() =>
+      jsonResponse({
+        id: { _serialized: 'true_628123456789@c.us_ABCDEF0123456789' },
+      }),
+    )
+    const adapter = new WahaAdapter({ fetchImpl: harness.fetchImpl })
+
+    const result = await adapter.send(wahaRequest())
+
+    expect(result).toMatchObject({
+      ok: true,
+      providerMessageId: 'ABCDEF0123456789',
+    })
+    expectNoLeak(result)
+  })
+
+  it('uses a plain string id as-is and reduces a serialized string id', async () => {
+    const plain = createFetchHarness(() =>
+      jsonResponse({ id: 'BAE5F0A1B2C3D4E5' }),
+    )
+    const serialized = createFetchHarness(() =>
+      jsonResponse({ id: 'true_628123456789@s.whatsapp.net_3EB0AABBCCDD' }),
+    )
+
+    const plainResult = await new WahaAdapter({
+      fetchImpl: plain.fetchImpl,
+    }).send(wahaRequest())
+    expect(plainResult).toMatchObject({
+      ok: true,
+      providerMessageId: 'BAE5F0A1B2C3D4E5',
+    })
+
+    const serializedResult = await new WahaAdapter({
+      fetchImpl: serialized.fetchImpl,
+    }).send(wahaRequest())
+    expect(serializedResult).toMatchObject({
+      ok: true,
+      providerMessageId: '3EB0AABBCCDD',
+    })
+    expectNoLeak(serializedResult)
+  })
+
+  it('extracts key.id from a NOWEB (Baileys) response', async () => {
+    const harness = createFetchHarness(() =>
+      jsonResponse({
+        key: {
+          remoteJid: '628123456789@s.whatsapp.net',
+          fromMe: true,
+          id: 'BAE594145F4C59B4',
+        },
+        message: { extendedTextMessage: { text: WAHA_TEXT } },
+        status: 'PENDING',
+      }),
+    )
+    const adapter = new WahaAdapter({ fetchImpl: harness.fetchImpl })
+
+    const result = await adapter.send(wahaRequest())
+
+    expect(result).toMatchObject({
+      ok: true,
+      providerMessageId: 'BAE594145F4C59B4',
+    })
+    expectNoLeak(result)
+  })
+
+  it('falls back to a waha_ id for 2xx bodies without a usable id', async () => {
+    const responders: ReadonlyArray<() => Response> = [
+      () => new Response(null, { status: 201 }),
+      () => new Response('<html>accepted</html>', { status: 200 }),
+      () => jsonResponse(['not', 'an', 'object']),
+      () => jsonResponse({ status: 'PENDING' }),
+      // A JID in an unknown shape is dropped rather than persisted.
+      () => jsonResponse({ id: '628123456789@c.us' }),
+      () => jsonResponse({ id: { _serialized: 'garbage@c.us' } }),
+    ]
+
+    for (const responder of responders) {
+      const harness = createFetchHarness(responder)
+      const result = await new WahaAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(wahaRequest())
+
+      expect(result).toMatchObject({ ok: true })
+      if (!result.ok) throw new Error('Expected a successful WAHA send')
+      expect(result.providerMessageId).toMatch(/^waha_/)
+      expectNoLeak(result)
+    }
+  })
+
+  it('treats a 2xx oversize body as success and cancels the stream', async () => {
+    const tracked = openStreamResponse(200, 'x'.repeat(65_537))
+    const harness = createFetchHarness(() => tracked.response)
+    const adapter = new WahaAdapter({ fetchImpl: harness.fetchImpl })
+
+    const result = await adapter.send(wahaRequest())
+
+    expect(result).toMatchObject({ ok: true })
+    if (!result.ok) throw new Error('Expected a successful WAHA send')
+    expect(result.providerMessageId).toMatch(/^waha_/)
+    expect(tracked.canceled()).toBe(true)
+  })
+
+  it('defaults session to "default" when credentials omit it', async () => {
+    const harness = createFetchHarness(() => jsonResponse({ id: 'ID1' }))
+    const adapter = new WahaAdapter({ fetchImpl: harness.fetchImpl })
+
+    await adapter.send(wahaRequest())
+
+    expect(parseJsonRecord(getBodyText(firstCall(harness)))['session']).toBe(
+      'default',
+    )
+  })
+
+  it('normalizes phone numbers to @c.us and passes supported JIDs through', async () => {
+    const cases: ReadonlyArray<{ readonly to: string; readonly chatId: string }> =
+      [
+        { to: '+628123456789', chatId: '628123456789@c.us' },
+        { to: '62812-3456-789', chatId: '628123456789@c.us' },
+        { to: ' +62 (812) 3456.789 ', chatId: '628123456789@c.us' },
+        { to: '628123456789@c.us', chatId: '628123456789@c.us' },
+        {
+          to: '628123456789@s.whatsapp.net',
+          chatId: '628123456789@s.whatsapp.net',
+        },
+        { to: '123456789012345@lid', chatId: '123456789012345@lid' },
+      ]
+
+    for (const testCase of cases) {
+      expect(toWahaChatId(testCase.to), testCase.to).toBe(testCase.chatId)
+
+      const harness = createFetchHarness(() => jsonResponse({ id: 'ID1' }))
+      await new WahaAdapter({ fetchImpl: harness.fetchImpl }).send(
+        wahaRequest({ to: testCase.to }),
+      )
+      expect(
+        parseJsonRecord(getBodyText(firstCall(harness)))['chatId'],
+        testCase.to,
+      ).toBe(testCase.chatId)
+    }
+  })
+
+  it('rejects recipients that are not a phone number or supported JID without calling fetch', async () => {
+    const recipients = [
+      'user@example.com',
+      '120363025246125486@g.us',
+      '@c.us',
+      'has space@c.us',
+      '628123456789@C.US',
+      'abc628123456789',
+      '+',
+      '1'.repeat(16),
+      '   ',
+    ]
+
+    for (const to of recipients) {
+      const harness = createFetchHarness(() => jsonResponse({ id: 'never' }))
+      const result = await new WahaAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(wahaRequest({ to }))
+
+      expect(result, to).toMatchObject({
+        ok: false,
+        reason: 'MISSING_RECIPIENT',
+        retryable: false,
+      })
+      expect(harness.calls, to).toHaveLength(0)
+      if (to.trim().length > 0) {
+        expect(JSON.stringify(result), to).not.toContain(to)
+      }
+    }
+  })
+
+  it('rejects a blank message without calling fetch', async () => {
+    const harness = createFetchHarness(() => jsonResponse({ id: 'never' }))
+    const adapter = new WahaAdapter({ fetchImpl: harness.fetchImpl })
+
+    const result = await adapter.send(wahaRequest({ text: '   ' }))
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'MISSING_MESSAGE',
+      retryable: false,
+    })
+    expect(harness.calls).toHaveLength(0)
+  })
+
+  it('joins a public https:// base URL (path prefix, port, trailing slashes) with /api/sendText', async () => {
+    const cases: ReadonlyArray<{ readonly baseUrl: string; readonly url: string }> =
+      [
+        {
+          baseUrl: 'https://gw.example.com/waha//',
+          url: 'https://gw.example.com/waha/api/sendText',
+        },
+        {
+          baseUrl: '  https://203.0.114.10:3000  ',
+          url: 'https://203.0.114.10:3000/api/sendText',
+        },
+        {
+          baseUrl: 'HTTPS://WAHA.Example.com:8443/',
+          url: 'https://waha.example.com:8443/api/sendText',
+        },
+      ]
+
+    for (const testCase of cases) {
+      const harness = createFetchHarness(() => jsonResponse({ id: 'ID1' }))
+      const result = await new WahaAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(
+        wahaRequest({
+          credentials: { baseUrl: testCase.baseUrl, apiKey: WAHA_API_KEY },
+        }),
+      )
+
+      expect(result, testCase.baseUrl).toMatchObject({ ok: true })
+      expect(callUrl(firstCall(harness)), testCase.baseUrl).toBe(testCase.url)
+    }
+  })
+
+  it.each([
+    'http://waha.example.com',
+    'http://waha.example.com/',
+    '  HTTP://waha.example.com:3000/waha  ',
+    'http://203.0.114.10:3000',
+  ])(
+    'rejects a plain http:// base URL without calling fetch or leaking the API key: %s',
+    async (baseUrl) => {
+      expect(parsePublicHttpsBaseUrl(baseUrl)).toBeNull()
+
+      const harness = createFetchHarness(() => jsonResponse({ id: 'never' }))
+      const result = await new WahaAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(wahaRequest({ credentials: { baseUrl, apiKey: WAHA_API_KEY } }))
+
+      expect(result).toMatchObject({
+        ok: false,
+        reason: 'INVALID_CREDENTIALS',
+        retryable: false,
+      })
+      expect(harness.calls).toHaveLength(0)
+      expectNoLeak(result, ['203.0.114.10'])
+    },
+  )
+
+  it('rejects invalid credentials as non-retryable INVALID_CREDENTIALS without calling fetch', async () => {
+    const credentialCases: readonly unknown[] = [
+      null,
+      'not-an-object',
+      ['array'],
+      { apiKey: WAHA_API_KEY },
+      { baseUrl: WAHA_BASE_URL },
+      { baseUrl: WAHA_BASE_URL, apiKey: '' },
+      { baseUrl: WAHA_BASE_URL, apiKey: 'key with space' },
+      { baseUrl: WAHA_BASE_URL, apiKey: 'kéy' },
+      { baseUrl: WAHA_BASE_URL, apiKey: 'x'.repeat(1025) },
+      { baseUrl: WAHA_BASE_URL, apiKey: WAHA_API_KEY, session: '   ' },
+      { baseUrl: WAHA_BASE_URL, apiKey: WAHA_API_KEY, session: 42 },
+      { baseUrl: 'not-a-url', apiKey: WAHA_API_KEY },
+      { baseUrl: 'ftp://waha.example.com', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://waha.example.com/?x=1', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://waha.example.com/#frag', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://user:pass@waha.example.com', apiKey: WAHA_API_KEY },
+      { baseUrl: 'http://waha.example.com', apiKey: WAHA_API_KEY },
+      { baseUrl: 'ws://waha.example.com', apiKey: WAHA_API_KEY },
+      // SSRF guard on https:// itself, independent of the scheme check.
+      { baseUrl: 'https://localhost:3000', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://127.0.0.1:3000', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://10.0.0.5:3000', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://192.168.1.10:3000', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://169.254.169.254', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://[::1]:3000', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://waha:3000', apiKey: WAHA_API_KEY },
+      { baseUrl: 'https://waha.internal', apiKey: WAHA_API_KEY },
+    ]
+
+    for (const credentials of credentialCases) {
+      const harness = createFetchHarness(() => jsonResponse({ id: 'never' }))
+      const result = await new WahaAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(wahaRequest({ credentials }))
+
+      const label = JSON.stringify(credentials)
+      expect(result, label).toMatchObject({
+        ok: false,
+        reason: 'INVALID_CREDENTIALS',
+        retryable: false,
+      })
+      expect(harness.calls, label).toHaveLength(0)
+      expectNoLeak(result, ['key with space', '127.0.0.1', '169.254.169.254'])
+    }
+  })
+
+  it('classifies HTTP failures for cooldown, retry and failover and cancels every body', async () => {
+    const cases: ReadonlyArray<{
+      readonly status: number
+      readonly reason: ProviderFailureReason
+      readonly retryable: boolean
+    }> = [
+      { status: 429, reason: 'RATE_LIMITED', retryable: true },
+      { status: 500, reason: 'PROVIDER_SERVER_ERROR', retryable: true },
+      { status: 502, reason: 'PROVIDER_SERVER_ERROR', retryable: true },
+      { status: 503, reason: 'PROVIDER_SERVER_ERROR', retryable: true },
+      { status: 401, reason: 'INVALID_CREDENTIALS', retryable: false },
+      { status: 403, reason: 'INVALID_CREDENTIALS', retryable: false },
+      { status: 400, reason: 'PROVIDER_REJECTED', retryable: false },
+      { status: 404, reason: 'PROVIDER_REJECTED', retryable: false },
+      { status: 422, reason: 'PROVIDER_REJECTED', retryable: false },
+    ]
+
+    for (const testCase of cases) {
+      const tracked = openStreamResponse(
+        testCase.status,
+        JSON.stringify({
+          message: `Session "default" is not working. Status: SCAN_QR_CODE. key=${WAHA_API_KEY} to=${WAHA_TO}`,
+        }),
+      )
+      const harness = createFetchHarness(() => tracked.response)
+      const result = await new WahaAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(wahaRequest())
+
+      expect(result, String(testCase.status)).toMatchObject({
+        ok: false,
+        reason: testCase.reason,
+        retryable: testCase.retryable,
+        providerStatus: testCase.status,
+      })
+      expect(tracked.canceled(), String(testCase.status)).toBe(true)
+      expectNoLeak(result, ['SCAN_QR_CODE', 'not working'])
+    }
+  })
+
+  it('classifies timeouts and network failures as retryable without leaking the error', async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string
+      readonly error: unknown
+      readonly reason: ProviderFailureReason
+    }> = [
+      {
+        label: 'AbortError',
+        error: new DOMException('The operation was aborted', 'AbortError'),
+        reason: 'TIMEOUT',
+      },
+      {
+        label: 'TimeoutError',
+        error: new DOMException('The operation timed out', 'TimeoutError'),
+        reason: 'TIMEOUT',
+      },
+      {
+        label: 'network TypeError',
+        error: new TypeError(`connect failed to ${WAHA_BASE_URL}`),
+        reason: 'NETWORK_ERROR',
+      },
+    ]
+
+    for (const testCase of cases) {
+      const harness = createFetchHarness(() => {
+        throw testCase.error
+      })
+      const result = await new WahaAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(wahaRequest())
+
+      expect(result, testCase.label).toMatchObject({
+        ok: false,
+        reason: testCase.reason,
+        retryable: true,
+      })
+      expectNoLeak(result, ['connect failed'])
+    }
+  })
+
+  it('aborts a hanging WAHA call through the hard fetch timeout', async () => {
+    const harness = createFetchHarness(
+      (call) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = call.init?.signal
+          if (signal === undefined || signal === null) {
+            reject(new Error('Expected a timeout signal'))
+            return
+          }
+          signal.addEventListener('abort', () => {
+            reject(signal.reason)
+          })
+        }),
+    )
+    const adapter = new WahaAdapter({ fetchImpl: harness.fetchImpl })
+
+    const result = await adapter.send(wahaRequest({ timeoutMs: 20 }))
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'TIMEOUT',
+      retryable: true,
+    })
+    expect(harness.calls).toHaveLength(1)
+  })
+})
+
 describe('createProviderAdapter registry (unit)', () => {
-  it('resolves all four ProviderType values to an adapter', () => {
+  it('resolves all five ProviderType values to an adapter', () => {
     const noNetwork = createFetchHarness(() => {
       throw new Error('Registry tests must not perform network I/O')
     })
@@ -1113,6 +1605,7 @@ describe('createProviderAdapter registry (unit)', () => {
       'fonnte',
       'waba',
       'email_webhook',
+      'waha',
     ]
 
     for (const providerType of providerTypes) {
@@ -1132,6 +1625,9 @@ describe('createProviderAdapter registry (unit)', () => {
         fetchImpl: noNetwork.fetchImpl,
       }),
     ).toBeInstanceOf(EmailWebhookAdapter)
+    expect(
+      createProviderAdapter('waha', { fetchImpl: noNetwork.fetchImpl }),
+    ).toBeInstanceOf(WahaAdapter)
   })
 
   it('returns a structured non-retryable PROVIDER_NOT_IMPLEMENTED for waba', async () => {
@@ -2122,6 +2618,131 @@ describe('Channels HTTP + D1', () => {
         bearerToken: EMAIL_BEARER,
       })
       expect(plaintext).not.toContain(`  ${EMAIL_URL}`)
+    })
+
+    it('registers a waha sender with a defaulted session and stores only ciphertext', async () => {
+      const wahaApiKey = 'waha-secret-api-key-0123456789'
+      const response = await testApp.request(
+        '/v1/channels/senders',
+        jsonInit(
+          'POST',
+          {
+            name: 'WAHA sender',
+            providerType: 'waha',
+            senderIdentifier: '+628123456789',
+            credentials: {
+              baseUrl: '  https://waha.example.com/  ',
+              apiKey: wahaApiKey,
+            },
+          },
+          KEY_A,
+        ),
+        env,
+      )
+
+      expect(response.status).toBe(201)
+      const body = await readJson<SenderBody>(response)
+      expect(body).toMatchObject({
+        name: 'WAHA sender',
+        providerType: 'waha',
+        senderIdentifier: '+628123456789',
+        status: 'active',
+      })
+      expect(body).not.toHaveProperty('credentials')
+      expect(body).not.toHaveProperty('credentialsEnc')
+      expect(JSON.stringify(body)).not.toContain(wahaApiKey)
+      expect(JSON.stringify(body)).not.toContain('waha.example.com')
+
+      const ciphertext = await selectSenderCredentials(body.id, TENANT_A)
+      if (ciphertext === null) throw new Error('Expected stored credentials')
+      expect(ciphertext).toMatch(/^v1\./)
+      expect(ciphertext).not.toContain(wahaApiKey)
+      expect(ciphertext).not.toContain('waha.example.com')
+
+      const plaintext = await decryptAesGcm(
+        ciphertext,
+        env.OTP_ENC_KEY,
+        senderAad(TENANT_A, body.id),
+      )
+      expect(JSON.parse(plaintext)).toEqual({
+        baseUrl: 'https://waha.example.com/',
+        apiKey: wahaApiKey,
+        session: 'default',
+      })
+
+      const listResponse = await testApp.request(
+        '/v1/channels/senders',
+        keyedInit(KEY_A),
+        env,
+      )
+      expect(listResponse.status).toBe(200)
+      const listText = await listResponse.text()
+      expect(listText).toContain('"providerType":"waha"')
+      expect(listText).not.toContain(wahaApiKey)
+      expect(listText).not.toContain('waha.example.com')
+    })
+
+    it('rejects invalid waha credentials with 422 and stores nothing', async () => {
+      const valid = {
+        baseUrl: 'https://waha.example.com',
+        apiKey: 'waha-secret-api-key',
+      }
+      const cases: ReadonlyArray<{
+        readonly label: string
+        readonly credentials: unknown
+      }> = [
+        { label: 'plain http:// public URL', credentials: { ...valid, baseUrl: 'http://waha.example.com' } },
+        { label: 'plain http:// public IP', credentials: { ...valid, baseUrl: 'http://203.0.114.10:3000' } },
+        { label: 'SSRF loopback', credentials: { ...valid, baseUrl: 'https://127.0.0.1:3000' } },
+        { label: 'SSRF private range', credentials: { ...valid, baseUrl: 'https://192.168.1.10:3000' } },
+        { label: 'SSRF metadata', credentials: { ...valid, baseUrl: 'https://169.254.169.254' } },
+        { label: 'single-label host', credentials: { ...valid, baseUrl: 'https://waha:3000' } },
+        { label: 'non-HTTP scheme', credentials: { ...valid, baseUrl: 'ftp://waha.example.com' } },
+        { label: 'query string', credentials: { ...valid, baseUrl: 'https://waha.example.com/?a=1' } },
+        { label: 'embedded credentials', credentials: { ...valid, baseUrl: 'https://u:p@waha.example.com' } },
+        { label: 'not a URL', credentials: { ...valid, baseUrl: 'not-a-url' } },
+        { label: 'empty API key', credentials: { ...valid, apiKey: '' } },
+        { label: 'API key with a space', credentials: { ...valid, apiKey: 'bad key' } },
+        { label: 'blank session', credentials: { ...valid, session: '   ' } },
+        { label: 'missing baseUrl', credentials: { apiKey: valid.apiKey } },
+        { label: 'missing apiKey', credentials: { baseUrl: valid.baseUrl } },
+        { label: 'unknown credential field', credentials: { ...valid, token: 'x' } },
+      ]
+
+      for (const testCase of cases) {
+        const name = `Invalid WAHA ${testCase.label}`
+        const response = await testApp.request(
+          '/v1/channels/senders',
+          jsonInit(
+            'POST',
+            {
+              name,
+              providerType: 'waha',
+              senderIdentifier: '+628123456789',
+              credentials: testCase.credentials,
+            },
+            KEY_A,
+          ),
+          env,
+        )
+
+        expect(response.status, testCase.label).toBe(422)
+        const problem = await readJson<ProblemBody>(response)
+        expect(problem.code, testCase.label).toBe('VALIDATION')
+        expect(JSON.stringify(problem), testCase.label).not.toContain(
+          valid.apiKey,
+        )
+        if (testCase.label.startsWith('plain http://')) {
+          // The field error states the https:// requirement explicitly.
+          const baseUrlError = problem.errors?.find((error) =>
+            error.path.includes('baseUrl'),
+          )
+          expect(baseUrlError?.message, testCase.label).toContain('https://')
+        }
+        expect(await countSendersByName(TENANT_A, name), testCase.label).toBe(
+          0,
+        )
+      }
     })
 
     it('rejects SSRF URLs, invalid Fonnte tokens and oversize WABA credentials with 422', async () => {
