@@ -1180,7 +1180,7 @@ describe('WahaAdapter (unit)', () => {
     const call = firstCall(harness)
     expect(callUrl(call)).toBe('https://waha.example.com/api/sendText')
     expect(call.init?.method).toBe('POST')
-    expect(call.init?.redirect).toBe('error')
+    expect(call.init?.redirect).toBe('manual')
     expect(getHeader(call, 'x-api-key')).toBe(WAHA_API_KEY)
     expect(getHeader(call, 'content-type')).toBe('application/json')
     expect(getHeader(call, 'accept')).toBe('application/json')
@@ -1526,6 +1526,27 @@ describe('WahaAdapter (unit)', () => {
       expect(tracked.canceled(), String(testCase.status)).toBe(true)
       expectNoLeak(result, ['SCAN_QR_CODE', 'not working'])
     }
+  })
+
+  it('rejects redirect responses as retryable network failures and cancels the body', async () => {
+    const tracked = openStreamResponse(
+      302,
+      `<html>${WAHA_BASE_URL}/${WAHA_API_KEY}</html>`,
+    )
+    const harness = createFetchHarness(() => tracked.response)
+
+    const result = await new WahaAdapter({ fetchImpl: harness.fetchImpl }).send(
+      wahaRequest(),
+    )
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'NETWORK_ERROR',
+      retryable: true,
+    })
+    expect(firstCall(harness).init?.redirect).toBe('manual')
+    expect(tracked.canceled()).toBe(true)
+    expectNoLeak(result)
   })
 
   it('classifies timeouts and network failures as retryable without leaking the error', async () => {

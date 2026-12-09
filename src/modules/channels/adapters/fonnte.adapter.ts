@@ -123,7 +123,7 @@ export class FonnteAdapter implements ProviderAdapter {
       method: 'POST',
       headers,
       body: form.toString(),
-      redirect: 'error',
+      redirect: 'manual',
       signal: signal ?? null,
     }
 

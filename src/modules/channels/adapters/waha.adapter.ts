@@ -243,7 +243,7 @@ export class WahaAdapter implements ProviderAdapter {
         chatId,
         text: request.text,
       }),
-      redirect: 'error',
+      redirect: 'manual',
       signal: signal ?? null,
     }
 

@@ -3,7 +3,8 @@
  *
  * Every provider/webhook call must go through `fetchWithTimeout()` so that:
  * - a hard timeout is always enforced with `AbortSignal.timeout()`;
- * - `x-request-id` and W3C `traceparent` are propagated.
+ * - `x-request-id` and W3C `traceparent` are propagated;
+ * - manual redirects fail closed without leaking the response body.
  */
 
 export interface TraceContext {
@@ -43,5 +44,19 @@ export async function fetchWithTimeout(
     ? AbortSignal.any([callerSignal, timeoutSignal])
     : timeoutSignal
 
-  return fetchImpl(url, { ...init, headers, signal })
+  const response = await fetchImpl(url, { ...init, headers, signal })
+
+  // Callers that opt into `redirect: 'manual'` must never follow a redirect
+  // hop. Reject it here so every adapter classifies the failure consistently
+  // as a retryable NETWORK_ERROR, and cancel the unread body first.
+  if (
+    init.redirect === 'manual' &&
+    response.status >= 300 &&
+    response.status < 400
+  ) {
+    await response.body?.cancel().catch(() => {})
+    throw new TypeError('Unexpected redirect response')
+  }
+
+  return response
 }

@@ -365,6 +365,35 @@ describe('http', () => {
     )
   })
 
+  it('rejects manual redirect responses and cancels the unread body', async () => {
+    let canceled = false
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('redirecting'))
+      },
+      cancel() {
+        canceled = true
+      },
+    })
+    const fakeFetch: FetchImplementation = async () =>
+      new Response(body, {
+        status: 302,
+        headers: { location: 'https://elsewhere.test/' },
+      })
+
+    await expect(
+      fetchWithTimeout(
+        'https://provider.test/redirect',
+        { method: 'POST', redirect: 'manual' },
+        1_000,
+        {},
+        fakeFetch,
+      ),
+    ).rejects.toThrow('Unexpected redirect response')
+
+    expect(canceled).toBe(true)
+  })
+
   it('aborts requests that exceed the timeout', async () => {
     const fakeFetch: FetchImplementation = (_input, init) => {
       const signal = init?.signal

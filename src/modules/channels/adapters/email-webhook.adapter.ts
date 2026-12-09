@@ -127,7 +127,7 @@ export class EmailWebhookAdapter implements ProviderAdapter {
       method: 'POST',
       headers,
       body: JSON.stringify(buildPayload(request)),
-      redirect: 'error',
+      redirect: 'manual',
       signal: signal ?? null,
     }
 
