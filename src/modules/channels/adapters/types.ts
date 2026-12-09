@@ -22,7 +22,12 @@
 import type { FetchImplementation, TraceContext } from '../../../shared/http'
 
 /** Mirrors `channels.tables.ts` / PRD §3.2 without importing Drizzle. */
-export type ProviderType = 'mock_wa' | 'fonnte' | 'waba' | 'email_webhook'
+export type ProviderType =
+  | 'mock_wa'
+  | 'fonnte'
+  | 'waba'
+  | 'email_webhook'
+  | 'waha'
 
 /** Closed, PII-free failure vocabulary shared by every adapter. */
 export type ProviderFailureReason =
@@ -454,14 +459,11 @@ function isBlockedHostname(hostname: string): boolean {
 }
 
 /**
- * Validate a provider endpoint: HTTPS only, no embedded credentials and no
- * private/reserved destinations.
- *
- * This is a static URL guard at the application layer: it inspects the
- * literal hostname only and does NOT resolve DNS, so public hostnames that
- * resolve to private addresses (DNS rebinding) are outside its scope.
+ * Shared static URL guard: bounded length, HTTPS only, no embedded
+ * credentials and no private/reserved destination. Returns `null`, never
+ * details, so a rejected URL is not echoed anywhere.
  */
-export function parsePublicHttpsUrl(value: unknown): string | null {
+function parsePublicHttps(value: unknown): URL | null {
   if (typeof value !== 'string') return null
 
   const trimmed = value.trim()
@@ -478,7 +480,40 @@ export function parsePublicHttpsUrl(value: unknown): string | null {
   if (url.username.length > 0 || url.password.length > 0) return null
   if (isBlockedHostname(url.hostname)) return null
 
-  return url.toString()
+  return url
+}
+
+/**
+ * Validate a provider endpoint: HTTPS only, no embedded credentials and no
+ * private/reserved destinations.
+ *
+ * This is a static URL guard at the application layer: it inspects the
+ * literal hostname only and does NOT resolve DNS, so public hostnames that
+ * resolve to private addresses (DNS rebinding) are outside its scope.
+ */
+export function parsePublicHttpsUrl(value: unknown): string | null {
+  const url = parsePublicHttps(value)
+  return url === null ? null : url.toString()
+}
+
+/**
+ * Validate and normalize the base URL of a self-hosted provider gateway.
+ *
+ * Same static guard as {@link parsePublicHttpsUrl}: `https:` only (`http:`
+ * and every other scheme are rejected), no embedded credentials, no
+ * private/reserved/internal hostnames and no DNS resolution. A base URL is
+ * joined with API paths, so a query string or fragment is rejected as well.
+ * The result has no trailing slash:
+ * `https://gw.example.com/` -> `https://gw.example.com`,
+ * `https://gw.example.com/prefix/` -> `https://gw.example.com/prefix`.
+ */
+export function parsePublicHttpsBaseUrl(value: unknown): string | null {
+  const url = parsePublicHttps(value)
+  if (url === null) return null
+  if (url.search.length > 0 || url.hash.length > 0) return null
+
+  const path = url.pathname.replace(/\/+$/, '')
+  return `${url.origin}${path}`
 }
 
 export type JsonBodyParseResult =
@@ -502,7 +537,11 @@ export function parseJsonBody(raw: string): JsonBodyParseResult {
   }
 }
 
-function toProviderMessageId(raw: unknown): string | null {
+/**
+ * Normalize one candidate provider id: a bounded non-empty string, a finite
+ * number or the first element of a non-empty array; `null` otherwise.
+ */
+export function toProviderMessageId(raw: unknown): string | null {
   if (typeof raw === 'string') {
     const trimmed = raw.trim()
     if (

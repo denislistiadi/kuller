@@ -11,6 +11,7 @@
 import { EmailWebhookAdapter } from './email-webhook.adapter'
 import { FonnteAdapter } from './fonnte.adapter'
 import { MockWaAdapter } from './mock-wa.adapter'
+import { WahaAdapter } from './waha.adapter'
 import {
   providerFailure,
   type ProviderAdapter,
@@ -53,6 +54,8 @@ export function createProviderAdapter(
       return new FonnteAdapter(options)
     case 'email_webhook':
       return new EmailWebhookAdapter(options)
+    case 'waha':
+      return new WahaAdapter(options)
     case 'waba':
       return new UnsupportedProviderAdapter('PROVIDER_NOT_IMPLEMENTED')
     default: {

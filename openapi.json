@@ -266,7 +266,8 @@
           "mock_wa",
           "fonnte",
           "waba",
-          "email_webhook"
+          "email_webhook",
+          "waha"
         ]
       },
       "Channels.SenderStatus": {
@@ -528,6 +529,85 @@
                 },
                 "required": [
                   "url"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "senderIdentifier",
+              "providerType",
+              "credentials"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              },
+              "senderIdentifier": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Phone number, email address or provider-specific identity."
+              },
+              "baseDelayMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 3000,
+                "description": "Minimum spacing between sends for this sender."
+              },
+              "jitterMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 4000,
+                "description": "Random extra spacing added on top of baseDelayMs."
+              },
+              "dailyCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "default": 100,
+                "description": "Maximum sends per WIB day."
+              },
+              "providerType": {
+                "type": "string",
+                "enum": [
+                  "waha"
+                ]
+              },
+              "credentials": {
+                "type": "object",
+                "properties": {
+                  "baseUrl": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048,
+                    "description": "Public base URL of the WAHA instance; https:// is required, e.g. https://waha.example.com. Private or internal hosts, embedded credentials, query strings and fragments are rejected."
+                  },
+                  "apiKey": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "WAHA API key sent as the X-Api-Key header."
+                  },
+                  "session": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "default": "default",
+                    "description": "WAHA session name used to send messages."
+                  }
+                },
+                "required": [
+                  "baseUrl",
+                  "apiKey"
                 ],
                 "additionalProperties": false
               }
@@ -1157,7 +1237,8 @@
           "mock_wa",
           "fonnte",
           "waba",
-          "email_webhook"
+          "email_webhook",
+          "waha"
         ]
       },
       "Dispatch.DeliveryAttemptStatus": {
