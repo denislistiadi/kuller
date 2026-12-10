@@ -48,10 +48,22 @@ async function refresh(): Promise<void> {
   }
 }
 
+/**
+ * Adopt a balance returned by a mutation (the top-up `201`). An in-flight
+ * refresh is cancelled first: it may have been read before the mutation
+ * committed and must not overwrite the newer value.
+ */
+function apply(balance: WalletBalance): void {
+  controller?.abort()
+  controller = null
+  state.value = { kind: 'ok', balance }
+}
+
 export function useWalletBalance() {
   return {
     balance: state,
     refresh,
+    apply,
     /** Load once per connection; later calls are no-ops until a refresh. */
     ensureLoaded(): void {
       if (state.value.kind === 'idle') void refresh()

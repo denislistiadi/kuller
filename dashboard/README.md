@@ -55,8 +55,11 @@ After `npm run openapi:generate` changes `../openapi.json` at the root, run `npm
 | Routing | `PUT /v1/channels/routes` (array order = priority) | `channel:write` |
 | Playground | `POST /v1/otp/send`, `POST /v1/messages/send` (auto or manual `Idempotency-Key`), polling `GET /v1/messages/{id}`, `GET /v1/ledger/balance` (optional) | `message:send`, `message:read`, `ledger:read` |
 | Messages | `GET /v1/ledger/entries` (list), `GET /v1/messages/{id}` (detail) | `ledger:read`, `message:read` |
+| Top Up (slide-over from the balance pill in the top bar or Playground) | `POST /v1/ledger/topup` with the session `X-Api-Key` and an `Idempotency-Key` that is regenerated on every open and after every `201` | `ledger:topup` |
 
 Without `ledger:read`, the balance chip and the ledger-based list show a short notice instead of an error. Sending, polling and lookup by ID keep working.
+
+Top Up sends only `amount` (integer, 1–1,000,000,000), the single property of `Ledger.TopUpRequest`. A `201` updates the shared balance from the response body and reloads the ledger list on Messages. A `403` shows a notice that the key lacks `ledger:topup` and keeps the session connected. `409`, `422` and `429` problems appear inline, and `422` field errors (`amount`, `idempotency-key`) highlight the matching input.
 
 Polling stops at `SENT`, `DELIVERED` or `FAILED` (`PROCESSING` is not final). It backs off from 1 s to 5 s, honours `Retry-After`, and times out after 2 minutes. The API rate limit is 100 requests per minute per IP and per tenant.
 

@@ -77,6 +77,8 @@ export type LedgerEntry = Schemas['Ledger.LedgerEntry']
 export type LedgerEntryType = Schemas['Ledger.EntryType']
 export type ListEntriesResponse = ResponseBody<'/v1/ledger/entries', 'get', 200>
 export type ListEntriesQuery = QueryParams<'/v1/ledger/entries', 'get'>
+export type TopUpRequest = RequestBody<'/v1/ledger/topup', 'post'>
+export type TopUpResponse = ResponseBody<'/v1/ledger/topup', 'post', 201>
 
 // ---------------------------------------------------------------------------
 // Dispatch

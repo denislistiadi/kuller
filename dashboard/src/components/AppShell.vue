@@ -2,13 +2,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { isApiError } from '../api/errors'
 import { useConnection } from '../composables/useConnection'
 import { useWalletBalance } from '../composables/useWalletBalance'
-import { displayHost, formatDateTime, formatNumber } from '../lib/format'
+import { displayHost, formatDateTime } from '../lib/format'
 import AppIcon from './AppIcon.vue'
+import BalancePill from './BalancePill.vue'
 import CopyButton from './CopyButton.vue'
 import SidebarNav from './SidebarNav.vue'
+import TopUpDialog from './TopUpDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -22,22 +23,6 @@ const connectionMenu = ref<HTMLElement | null>(null)
 const pageTitle = computed(() => route.meta.title ?? 'Console')
 const host = computed(() => (connection.value ? displayHost(connection.value.baseUrl) : ''))
 const limited = computed(() => connection.value?.authProbe === 'limited')
-
-const balanceTitle = computed(() => {
-  const state = wallet.balance.value
-  switch (state.kind) {
-    case 'ok':
-      return `Available ${formatNumber(state.balance.availableCredits)} · reserved ${formatNumber(state.balance.reservedCredits)} — klik untuk refresh`
-    case 'forbidden':
-      return 'Saldo butuh permission ledger:read'
-    case 'error':
-      return isApiError(state.error) && state.error.kind === 'network'
-        ? 'Saldo tidak dapat dimuat (jaringan/CORS) — klik untuk coba lagi'
-        : 'Saldo tidak dapat dimuat — klik untuk coba lagi'
-    default:
-      return 'Memuat saldo…'
-  }
-})
 
 async function onDisconnect(): Promise<void> {
   connectionMenuOpen.value = false
@@ -183,23 +168,8 @@ onBeforeUnmount(() => {
             </Transition>
           </div>
 
-          <!-- Balance pill -->
-          <button
-            type="button"
-            class="hidden h-8 items-center gap-1.5 rounded-full border border-line bg-white px-3 text-[12px] shadow-rim transition-colors hover:border-line-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent sm:inline-flex"
-            :title="balanceTitle"
-            :aria-label="balanceTitle"
-            @click="wallet.refresh()"
-          >
-            <AppIcon name="coins" :size="14" class="text-muted" />
-            <template v-if="wallet.balance.value.kind === 'ok'">
-              <span class="num font-semibold text-ink">{{ formatNumber(wallet.balance.value.balance.availableCredits) }}</span>
-              <span class="text-muted">cr</span>
-            </template>
-            <span v-else-if="wallet.balance.value.kind === 'forbidden'" class="num text-muted">n/a</span>
-            <span v-else-if="wallet.balance.value.kind === 'error'" class="num text-bad-800">—</span>
-            <span v-else class="num text-muted">···</span>
-          </button>
+          <!-- Balance pill + Top Up -->
+          <BalancePill collapse />
 
           <button type="button" class="btn btn-secondary btn-sm" aria-label="Disconnect" @click="onDisconnect">
             <AppIcon name="logout" :size="14" />
@@ -212,5 +182,8 @@ onBeforeUnmount(() => {
         <slot />
       </main>
     </div>
+
+    <!-- Single Top Up host, opened from any balance pill -->
+    <TopUpDialog />
   </div>
 </template>
