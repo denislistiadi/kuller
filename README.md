@@ -120,6 +120,27 @@ All 13 operations below are exactly the ones in `openapi.json`; the document its
 - `X-Signature-256` accepts `<64 hex>` or `sha256=<64 hex>`; an invalid signature returns
   `401 INVALID_SIGNATURE`.
 
+## Admin Console (`dashboard/`)
+
+`dashboard/` is an isolated Vue 3 SPA (Vite, TypeScript strict, Tailwind CSS v4) for sender
+management, failover routing, a send/poll playground and message inspection. It deploys to
+Cloudflare Pages and shares no build with the Worker: it has its own `package.json`, lockfile
+and `tsconfig`.
+
+- **BYOK:** the API base URL and `X-Api-Key` are entered on the Connect page and kept only in
+  the tab's `sessionStorage`. No key is baked into the bundle, and Disconnect wipes all
+  dashboard state.
+- **Contract-first:** `src/api/schema.d.ts` is generated from `openapi.json`. After
+  `npm run openapi:generate` at the root, run `npm run gen:api` in `dashboard/` and commit the
+  result.
+- **Scripts:** `npm run dev` (port 5173, already in the local `ALLOWED_ORIGINS`),
+  `npm run typecheck`, and `npm run build` (typecheck plus static output in `dashboard/dist/`).
+- **CI:** `.github/workflows/dashboard.yml` runs only when the dashboard or contract changes,
+  and checks generated-type drift, typecheck and build.
+
+See [`dashboard/README.md`](dashboard/README.md) for Cloudflare Pages settings, security
+headers, CORS requirements and current backend gaps.
+
 ## Local Development
 
 **Prerequisites:** Node.js 24+ and npm.
