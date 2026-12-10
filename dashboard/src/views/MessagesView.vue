@@ -20,6 +20,7 @@ import { useApiClient } from '../composables/useConnection'
 import { useMessagePolling } from '../composables/useMessagePolling'
 import { useSenderDirectory } from '../composables/useSenderDirectory'
 import { useSessionHistory } from '../composables/useSessionHistory'
+import { useTopUp } from '../composables/useTopUp'
 import { formatCompactDateTime, formatNumber, shortId } from '../lib/format'
 
 const props = defineProps<{ id?: string }>()
@@ -226,6 +227,12 @@ const filteredRows = computed(() =>
 )
 
 const initialLoading = computed(() => ledgerLoading.value && !ledgerLoaded.value && history.entries.value.length === 0)
+
+// A top-up from the top bar appends a TOPUP entry: reload the first page so
+// the loaded entries and cursor match the ledger again.
+watch(useTopUp().revision, () => {
+  if (!ledgerForbidden.value) void loadLedger()
+})
 
 onMounted(() => loadLedger())
 onBeforeUnmount(() => ledgerController?.abort())

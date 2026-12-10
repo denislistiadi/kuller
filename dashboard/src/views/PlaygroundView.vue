@@ -2,8 +2,10 @@
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 
 import { PURPOSE_LABELS } from '../api/enums'
+import { isApiError } from '../api/errors'
 import type { MessageAcceptedResponse, MessagePurpose } from '../api/types'
 import AppIcon from '../components/AppIcon.vue'
+import BalancePill from '../components/BalancePill.vue'
 import CopyButton from '../components/CopyButton.vue'
 import EmptyState from '../components/EmptyState.vue'
 import ErrorAlert from '../components/ErrorAlert.vue'
@@ -15,8 +17,8 @@ import { useApiClient } from '../composables/useConnection'
 import { useMessagePolling } from '../composables/useMessagePolling'
 import { useSenderDirectory } from '../composables/useSenderDirectory'
 import { useSessionHistory } from '../composables/useSessionHistory'
+import { useTopUp } from '../composables/useTopUp'
 import { useWalletBalance } from '../composables/useWalletBalance'
-import { formatNumber } from '../lib/format'
 import {
   INDONESIAN_WA_HTML_PATTERN,
   INDONESIAN_WA_PATTERN,
@@ -43,6 +45,7 @@ const directory = useSenderDirectory()
 const history = useSessionHistory()
 const polling = useMessagePolling()
 const wallet = useWalletBalance()
+const topUp = useTopUp()
 
 // ----- form ---------------------------------------------------------------
 
@@ -170,11 +173,12 @@ const traceState = computed<'idle' | 'live' | 'final' | 'paused'>(() => {
   return status === 'SENT' || status === 'DELIVERED' || status === 'FAILED' ? 'final' : 'paused'
 })
 
-const balanceHint = computed(() => {
-  const state = wallet.balance.value
-  if (state.kind === 'ok') return `Saldo ${formatNumber(state.balance.availableCredits)} cr`
-  if (state.kind === 'forbidden') return 'Saldo n/a — butuh ledger:read'
-  return null
+/** `402 INSUFFICIENT_CREDITS`: offer a Top Up right next to the error. */
+const needsCredits = computed(() => isApiError(sendError.value) && sendError.value.status === 402)
+
+// Credits were added: the 402 no longer applies.
+watch(topUp.revision, () => {
+  if (needsCredits.value) sendError.value = null
 })
 
 onMounted(() => {
@@ -306,16 +310,24 @@ onMounted(() => {
           </p>
         </div>
 
-        <ErrorAlert v-if="sendError" :error="sendError" permission="message:send" dismissible @dismiss="sendError = null" />
+        <div v-if="sendError" class="space-y-2">
+          <ErrorAlert :error="sendError" permission="message:send" dismissible @dismiss="sendError = null" />
+          <div v-if="needsCredits" class="flex justify-end">
+            <button type="button" class="btn btn-secondary btn-sm" aria-haspopup="dialog" @click="topUp.openDialog()">
+              <AppIcon name="plus" :size="14" /> Top Up kredit
+            </button>
+          </div>
+        </div>
 
-        <div class="space-y-2 pt-1">
+        <div class="space-y-2.5 pt-1">
           <button type="submit" class="btn btn-primary btn-lg w-full" :disabled="sending">
             <AppIcon v-if="!sending" name="playground" :size="16" />
             {{ sending ? 'Sending…' : `Send ${purpose === 'otp' ? 'OTP' : 'Message'}` }}
           </button>
-          <p class="text-center text-[11.5px] text-muted">
-            Reserve 1 kredit<template v-if="balanceHint"> · <span class="num">{{ balanceHint }}</span></template>
-          </p>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <p class="text-[11.5px] text-muted">Reserve <span class="num">1</span> kredit per kirim</p>
+            <BalancePill />
+          </div>
         </div>
       </form>
 
