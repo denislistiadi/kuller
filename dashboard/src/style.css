@@ -1,0 +1,190 @@
+@import 'tailwindcss';
+
+/*
+ * Kuller Console — "Playful Minimalist" design tokens.
+ *
+ * The default Tailwind palette is cleared on purpose (`--color-*: initial`) so
+ * only the warm, tactile tokens below can be used: no stray slate/indigo/purple
+ * utilities can sneak into the UI.
+ */
+@theme {
+  --color-*: initial;
+  --color-white: #ffffff;
+  --color-black: #000000;
+
+  /* Surfaces */
+  --color-canvas: #faf9f5;
+  --color-surface: #ffffff;
+  --color-subtle: #f3f1ea;
+  --color-line: #e6e3dc;
+  --color-line-strong: #cfcac0;
+
+  /* Ink */
+  --color-ink: #1c1917;
+  --color-ink-hover: #2e2a27;
+  --color-ink-soft: #57534e;
+  --color-muted: #8a847c;
+
+  /* Single playful accent */
+  --color-accent: #ff5a36;
+  --color-accent-hover: #e54826;
+  --color-accent-soft: #fff0ec;
+
+  /* Status pastels */
+  --color-ok-50: #e8f8ee;
+  --color-ok-200: #bbf7d0;
+  --color-ok-500: #22c55e;
+  --color-ok-800: #166534;
+  --color-warn-50: #fef6dc;
+  --color-warn-200: #fde68a;
+  --color-warn-500: #f59e0b;
+  --color-warn-800: #92400e;
+  --color-bad-50: #feecef;
+  --color-bad-200: #fecdd3;
+  --color-bad-500: #f43f5e;
+  --color-bad-800: #9f1239;
+
+  /* Provider tints (distinct from status pastels) */
+  --color-teal-50: #e6f4f1;
+  --color-teal-200: #c3e6df;
+  --color-teal-800: #0f5f55;
+  --color-blue-50: #eaf1fb;
+  --color-blue-200: #ccddf3;
+  --color-blue-800: #1d4e89;
+  --color-apricot-50: #fdf0e3;
+  --color-apricot-200: #f5d9bc;
+  --color-apricot-800: #8a4b14;
+  --color-steel-50: #edf0f4;
+  --color-steel-200: #d5dce5;
+  --color-steel-800: #3b4a5c;
+
+  /* Type */
+  --font-sans: 'Plus Jakarta Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Tactile rims (flat offsets, never blurry) */
+  --shadow-rim: 0 1px 0 0 #e6e3dc;
+  --shadow-rim-lg: 0 3px 0 0 #e6e3dc;
+  --shadow-press: 0 2px 0 0 rgb(28 25 23 / 0.18);
+  --shadow-accent-rim: 0 2px 0 0 #e54826;
+  --shadow-popover: 0 10px 28px -14px rgb(28 25 23 / 0.28);
+  --shadow-drawer: -16px 0 40px -24px rgb(28 25 23 / 0.35);
+
+  --animate-soft-pulse: soft-pulse 1.8s ease-in-out infinite;
+
+  @keyframes soft-pulse {
+    0%,
+    100% {
+      box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent);
+    }
+    50% {
+      box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 0%, transparent);
+    }
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply min-h-screen bg-canvas font-sans text-ink;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  ::selection {
+    background-color: var(--color-accent-soft);
+    color: var(--color-ink);
+  }
+
+  code,
+  kbd,
+  samp {
+    @apply font-mono;
+    font-size: 0.92em;
+  }
+
+  :focus-visible {
+    outline-color: var(--color-accent);
+  }
+}
+
+@layer components {
+  /* Buttons ---------------------------------------------------------------- */
+  .btn {
+    @apply inline-flex h-9 items-center justify-center gap-1.5 rounded-lg px-3.5 text-[13px] font-semibold whitespace-nowrap transition-all select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:pointer-events-none disabled:opacity-45;
+  }
+  .btn-primary {
+    @apply bg-ink text-white shadow-press hover:bg-ink-hover active:translate-y-px active:shadow-none;
+  }
+  .btn-secondary {
+    @apply border border-line bg-white text-ink shadow-rim hover:border-line-strong active:translate-y-px active:shadow-none;
+  }
+  .btn-ghost {
+    @apply text-ink-soft hover:bg-subtle hover:text-ink;
+  }
+  .btn-danger {
+    @apply text-bad-800 hover:bg-bad-50;
+  }
+  .btn-sm {
+    @apply h-8 px-2.5 text-[12px];
+  }
+  .btn-lg {
+    @apply h-10 px-4 text-[14px];
+  }
+  .btn-icon {
+    @apply w-8 px-0;
+  }
+
+  /* Form controls ---------------------------------------------------------- */
+  .input {
+    @apply block h-9 w-full rounded-lg border border-line bg-white px-3 text-[14px] text-ink transition-colors placeholder:text-muted hover:border-line-strong focus:border-accent focus:ring-[3px] focus:ring-accent/15 focus:outline-none disabled:bg-subtle disabled:text-muted read-only:bg-canvas;
+  }
+  textarea.input {
+    @apply h-auto py-2 leading-relaxed;
+  }
+  .input-invalid {
+    @apply border-bad-500 hover:border-bad-500 focus:border-bad-500 focus:ring-bad-500/15;
+  }
+  .label {
+    @apply mb-1.5 block text-[13px] font-semibold text-ink;
+  }
+  .help {
+    @apply mt-1.5 text-[12px] leading-snug text-muted;
+  }
+  .field-error {
+    @apply mt-1.5 text-[12px] font-medium text-bad-800;
+  }
+
+  /* Surfaces & tables ------------------------------------------------------ */
+  .panel {
+    @apply rounded-xl border border-line bg-white;
+  }
+  .th {
+    @apply h-10 px-4 text-left text-[11px] font-semibold tracking-wider whitespace-nowrap text-muted uppercase;
+  }
+  .td {
+    @apply px-4 py-3 text-[13px] whitespace-nowrap text-ink-soft;
+  }
+  .num {
+    @apply font-mono tabular-nums;
+  }
+  .eyebrow {
+    @apply text-[11px] font-semibold tracking-wider text-muted uppercase;
+  }
+  .skeleton {
+    @apply animate-pulse rounded-md bg-subtle;
+  }
+
+  /* Super-faint playful dot grid (Connect screen) */
+  .dot-grid {
+    background-color: var(--color-canvas);
+    background-image: radial-gradient(var(--color-line) 1px, transparent 1px);
+    background-size: 18px 18px;
+  }
+}

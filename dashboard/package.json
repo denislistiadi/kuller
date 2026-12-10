@@ -1,0 +1,29 @@
+{
+  "name": "kuller-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Kuller admin & developer console (Vue 3 SPA for Cloudflare Pages)",
+  "scripts": {
+    "dev": "vite",
+    "gen:api": "openapi-typescript ../openapi.json -o src/api/schema.d.ts",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.app.json && vue-tsc --noEmit -p tsconfig.node.json",
+    "build": "npm run typecheck && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "vue": "^3.5.47",
+    "vue-router": "^5.6.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^22.20.7",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "@vue/tsconfig": "^0.9.1",
+    "openapi-typescript": "^7.13.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~5.9.3",
+    "vite": "^8.4.2",
+    "vue-tsc": "^3.4.1"
+  }
+}
