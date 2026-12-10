@@ -28,6 +28,8 @@ import type {
   SendMessageRequest,
   SendOtpRequest,
   Sender,
+  TopUpRequest,
+  TopUpResponse,
   WalletBalance,
 } from './types'
 
@@ -216,6 +218,18 @@ export function createApiClient(connection: ApiConnection) {
       request<ListEntriesResponse>(connection, 'GET', '/v1/ledger/entries', {
         query,
         signal,
+      }),
+
+    /**
+     * `POST /v1/ledger/topup` — `ledger:topup`. Same key + same amount replays
+     * the original entry (`201` + `Idempotency-Replayed: true`); same key with
+     * a different amount is a `409`.
+     */
+    topUp: (body: TopUpRequest, options: DispatchOptions) =>
+      request<TopUpResponse>(connection, 'POST', '/v1/ledger/topup', {
+        body,
+        headers: { 'Idempotency-Key': options.idempotencyKey },
+        signal: options.signal,
       }),
 
     /** `POST /v1/otp/send` — `message:send`. */
