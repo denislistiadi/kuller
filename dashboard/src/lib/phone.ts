@@ -1,8 +1,8 @@
-/** Mirrors `Dispatch.SendOtpRequest.to.pattern` in openapi.json. */
+/**
+ * Mirrors the WhatsApp branch of `Dispatch.SendOtpRequest.to`
+ * (`anyOf[0].pattern`) in openapi.json.
+ */
 export const INDONESIAN_WA_PATTERN = /^\+628[1-9][0-9]{7,11}$/
-
-/** Same pattern as an HTML `pattern` attribute (implicitly anchored). */
-export const INDONESIAN_WA_HTML_PATTERN = '\+628[1-9][0-9]{7,11}'
 
 /**
  * Best-effort normalisation of common Indonesian inputs to `+628…`:

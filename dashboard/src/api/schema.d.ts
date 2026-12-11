@@ -1147,7 +1147,7 @@ export interface components {
             createdAt: string;
         };
         /** @enum {string} */
-        "Channels.ProviderType": "mock_wa" | "fonnte" | "waba" | "email_webhook" | "waha";
+        "Channels.ProviderType": "mock_wa" | "fonnte" | "waba" | "email_webhook" | "waha" | "resend";
         /** @enum {string} */
         "Channels.SenderStatus": "active" | "cooling_down" | "disabled";
         "Channels.Problem": {
@@ -1298,6 +1298,31 @@ export interface components {
              */
             dailyCap: number;
             /** @enum {string} */
+            providerType: "resend";
+            credentials: {
+                /** @description Resend API key (re_…) sent as Authorization: Bearer. Needs permission to send emails from the sender identifier domain. */
+                apiKey: string;
+            };
+        } | {
+            name: string;
+            /** @description Phone number, email address or provider-specific identity. */
+            senderIdentifier: string;
+            /**
+             * @description Minimum spacing between sends for this sender.
+             * @default 3000
+             */
+            baseDelayMs: number;
+            /**
+             * @description Random extra spacing added on top of baseDelayMs.
+             * @default 4000
+             */
+            jitterMs: number;
+            /**
+             * @description Maximum sends per WIB day.
+             * @default 100
+             */
+            dailyCap: number;
+            /** @enum {string} */
             providerType: "waba";
             /** @default {} */
             credentials: {
@@ -1394,7 +1419,7 @@ export interface components {
             code?: string;
         };
         "Dispatch.SendOtpRequest": {
-            /** @description Recipient WhatsApp number in +628… E.164 format. */
+            /** @description Recipient: an Indonesian WhatsApp number in +628… E.164 format, or an email address (trimmed and lowercased, at most 254 characters). WhatsApp numbers are delivered only through WhatsApp senders, email addresses only through email senders (email_webhook, resend). */
             to: string;
             /** @description One-time code delivered to the recipient. Never logged or returned. */
             code: string;
@@ -1405,7 +1430,7 @@ export interface components {
             ttlSeconds: number;
         };
         "Dispatch.SendMessageRequest": {
-            /** @description Recipient WhatsApp number in +628… E.164 format. */
+            /** @description Recipient: an Indonesian WhatsApp number in +628… E.164 format, or an email address (trimmed and lowercased, at most 254 characters). WhatsApp numbers are delivered only through WhatsApp senders, email addresses only through email senders (email_webhook, resend). */
             to: string;
             /** @description Notification body. Provide exactly one of text/message. */
             text?: string;
@@ -1437,7 +1462,7 @@ export interface components {
             createdAt: string;
         };
         /** @enum {string} */
-        "Dispatch.ProviderType": "mock_wa" | "fonnte" | "waba" | "email_webhook" | "waha";
+        "Dispatch.ProviderType": "mock_wa" | "fonnte" | "waba" | "email_webhook" | "waha" | "resend";
         /** @enum {string} */
         "Dispatch.DeliveryAttemptStatus": "SUCCESS" | "RETRY_PACED" | "FAILED_PROVIDER" | "TIMEOUT";
         "Webhooks.InboundAckResponse": {
