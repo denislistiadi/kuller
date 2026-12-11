@@ -1132,9 +1132,19 @@
         "type": "object",
         "properties": {
           "to": {
-            "type": "string",
-            "pattern": "^\\+628[1-9][0-9]{7,11}$",
-            "description": "Recipient WhatsApp number in +628… E.164 format."
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^\\+628[1-9][0-9]{7,11}$"
+              },
+              {
+                "type": "string",
+                "maxLength": 254,
+                "format": "email",
+                "pattern": "^[A-Za-z0-9_'+-]+(?:\\.[A-Za-z0-9_'+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])$"
+              }
+            ],
+            "description": "Recipient: an Indonesian WhatsApp number in +628… E.164 format, or an email address (trimmed and lowercased, at most 254 characters). WhatsApp numbers are delivered only through WhatsApp senders, email addresses only through email senders (email_webhook, resend)."
           },
           "code": {
             "type": "string",
@@ -1159,9 +1169,19 @@
         "type": "object",
         "properties": {
           "to": {
-            "type": "string",
-            "pattern": "^\\+628[1-9][0-9]{7,11}$",
-            "description": "Recipient WhatsApp number in +628… E.164 format."
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^\\+628[1-9][0-9]{7,11}$"
+              },
+              {
+                "type": "string",
+                "maxLength": 254,
+                "format": "email",
+                "pattern": "^[A-Za-z0-9_'+-]+(?:\\.[A-Za-z0-9_'+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])$"
+              }
+            ],
+            "description": "Recipient: an Indonesian WhatsApp number in +628… E.164 format, or an email address (trimmed and lowercased, at most 254 characters). WhatsApp numbers are delivered only through WhatsApp senders, email addresses only through email senders (email_webhook, resend)."
           },
           "text": {
             "type": "string",

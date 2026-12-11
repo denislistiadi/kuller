@@ -13,6 +13,13 @@
  * - Queue jobs contain ids and correlation metadata only. The queue consumer
  *   (T15) decrypts the stored ciphertext itself.
  *
+ * Recipient channels:
+ * - `to` is either an Indonesian WhatsApp number or an email address
+ *   (trimmed + lowercased). Its `DeliveryChannel` is derived here and checked
+ *   against the tenant's active routes before any credit is reserved, so an
+ *   email cannot be accepted when only WhatsApp senders exist (and vice versa).
+ *   The queue consumer re-applies the same guard per route.
+ *
  * Credit safety:
  * - A reservation is released when a concurrent idempotency replay wins, when
  *   the atomic message insert fails, or when enqueueing fails. An enqueue
@@ -29,7 +36,7 @@ import {
 } from '../../shared/crypto'
 import { AppError } from '../../shared/errors'
 import { maskPhone, type Logger } from '../../shared/log'
-import type { ChannelsService } from '../channels'
+import type { ChannelsService, DeliveryChannel } from '../channels'
 import type { LedgerService } from '../ledger'
 import type {
   DeliveryAttemptRecord,
@@ -48,8 +55,15 @@ import type {
   SendOtpInput,
 } from './dispatch.schemas'
 
+/** Mirrors `INDONESIAN_WHATSAPP_NUMBER_PATTERN` in `dispatch.schemas.ts`. */
 const INDONESIAN_WHATSAPP_NUMBER_PATTERN =
   /^\+628[1-9][0-9]{7,11}$/
+/** Mirrors `EMAIL_RECIPIENT_PATTERN` in `dispatch.schemas.ts`. */
+const EMAIL_RECIPIENT_PATTERN =
+  /^[A-Za-z0-9_'+-]+(?:\.[A-Za-z0-9_'+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])$/
+const MAX_EMAIL_RECIPIENT_LENGTH = 254
+/** Fixed width, so a masked email never reveals the local-part length. */
+const EMAIL_LOCAL_MASK = '***'
 const OTP_CODE_PATTERN = /^[0-9]{4,8}$/
 const MAX_IDEMPOTENCY_KEY_LENGTH = 256
 const MAX_MESSAGE_ID_LENGTH = 128
@@ -220,24 +234,50 @@ export function renderDispatchText(
 }
 
 /**
- * Mask a recipient for display. Phone numbers use the shared `maskPhone`
- * helper; email addresses are masked defensively for future notification
- * channels.
+ * Mask a recipient for display (`recipient_masked`, `202` bodies, status DTOs).
+ *
+ * - Phone numbers use the shared `maskPhone` helper (`+62812****789`).
+ * - Email addresses keep the domain but reveal at most the first two
+ *   characters of the local part, and never more than half of it, followed by
+ *   a fixed `***` (`abcdef@domain.com` -> `ab***@domain.com`,
+ *   `ab@domain.com` -> `a***@domain.com`, `a@domain.com` -> `***@domain.com`).
+ *   The fixed width hides the local-part length.
  */
 export function maskRecipient(recipient: string): string {
   const trimmed = recipient.trim()
   const atIndex = trimmed.lastIndexOf('@')
 
   if (atIndex > 0 && atIndex < trimmed.length - 1) {
-    const local = trimmed.slice(0, atIndex)
-    const domain = trimmed.slice(atIndex + 1)
-    const visibleLength = local.length > 2 ? 2 : 0
-    const visible = local.slice(0, visibleLength)
-    const hiddenLength = Math.max(1, local.length - visible.length)
-    return `${visible}${'*'.repeat(hiddenLength)}@${domain}`
+    const local = trimmed.slice(0, atIndex).toLowerCase()
+    const domain = trimmed.slice(atIndex + 1).toLowerCase()
+    const visibleLength = Math.min(2, Math.floor(local.length / 2))
+    return `${local.slice(0, visibleLength)}${EMAIL_LOCAL_MASK}@${domain}`
   }
 
   return maskPhone(trimmed)
+}
+
+/**
+ * Delivery channel of an already-normalized recipient, or `null` when it is
+ * neither an Indonesian WhatsApp number nor an email address.
+ *
+ * Shared by the send path and the queue consumer so both apply the same
+ * recipient <-> provider guard (`whatsapp` -> WhatsApp providers, `email` ->
+ * `email_webhook` / `resend`).
+ */
+export function recipientDeliveryChannel(
+  recipient: string,
+): DeliveryChannel | null {
+  if (INDONESIAN_WHATSAPP_NUMBER_PATTERN.test(recipient)) return 'whatsapp'
+
+  if (
+    recipient.length <= MAX_EMAIL_RECIPIENT_LENGTH &&
+    EMAIL_RECIPIENT_PATTERN.test(recipient)
+  ) {
+    return 'email'
+  }
+
+  return null
 }
 
 function assertIdempotencyKey(idempotencyKey: string): string {
@@ -267,16 +307,44 @@ function assertRequestId(requestId: string): string {
   return requestId.trim()
 }
 
-function assertIndonesianWhatsAppNumber(value: string): string {
+interface NormalizedRecipient {
+  /** Trimmed phone number, or trimmed + lowercased email address. */
+  readonly address: string
+  readonly channel: DeliveryChannel
+}
+
+/**
+ * Defense in depth behind the Zod schema: the service may be called without
+ * the HTTP layer (tests, future internal callers), so it re-normalizes and
+ * re-validates `to` with the same rules.
+ */
+function normalizeRecipient(value: string): NormalizedRecipient {
+  if (typeof value !== 'string') {
+    throw new AppError('VALIDATION', 'Recipient is required')
+  }
+
   const trimmed = value.trim()
-  if (!INDONESIAN_WHATSAPP_NUMBER_PATTERN.test(trimmed)) {
+  const address = trimmed.includes('@') ? trimmed.toLowerCase() : trimmed
+  const channel = recipientDeliveryChannel(address)
+
+  if (channel === null) {
     throw new AppError(
       'VALIDATION',
-      'Recipient must be an Indonesian WhatsApp number in +628… E.164 format',
+      `Recipient must be an Indonesian WhatsApp number in +628… E.164 format or an email address of at most ${MAX_EMAIL_RECIPIENT_LENGTH} characters`,
     )
   }
 
-  return trimmed
+  return { address, channel }
+}
+
+/** `NO_ACTIVE_CHANNEL` detail naming the recipient channel that has no route. */
+function noCompatibleRouteDetail(
+  purpose: DispatchPurpose,
+  channel: DeliveryChannel,
+): string {
+  return channel === 'email'
+    ? `No active ${purpose} route can deliver to an email address. Route an active email sender (email_webhook or resend) for this purpose.`
+    : `No active ${purpose} route can deliver to a WhatsApp number. Route an active WhatsApp sender for this purpose.`
 }
 
 function assertOtpCode(value: string): string {
@@ -461,13 +529,13 @@ export class DispatchService {
     requestId: string,
     traceparent?: string,
   ): Promise<DispatchAcceptedResult> {
-    const recipient = assertIndonesianWhatsAppNumber(input.to)
+    const recipient = normalizeRecipient(input.to)
     const code = assertOtpCode(input.code)
     const ttlSeconds = assertOtpTtlSeconds(input.ttlSeconds)
     const canonicalRequest = JSON.stringify({
       endpoint: '/v1/otp/send',
       purpose: 'otp',
-      to: recipient,
+      to: recipient.address,
       code,
       ttlSeconds,
     })
@@ -494,12 +562,12 @@ export class DispatchService {
     requestId: string,
     traceparent?: string,
   ): Promise<DispatchAcceptedResult> {
-    const recipient = assertIndonesianWhatsAppNumber(input.to)
+    const recipient = normalizeRecipient(input.to)
     const text = resolveNotificationText(input)
     const canonicalRequest = JSON.stringify({
       endpoint: '/v1/messages/send',
       purpose: 'notification',
-      to: recipient,
+      to: recipient.address,
       text,
     })
     const payload = JSON.stringify({ text })
@@ -675,7 +743,7 @@ export class DispatchService {
     principal: Principal,
     idempotencyKey: string,
     purpose: DispatchPurpose,
-    recipient: string,
+    recipient: NormalizedRecipient,
     requestHash: string,
     payload: string,
     requestId: string,
@@ -703,19 +771,26 @@ export class DispatchService {
       return buildReplayResult(existing)
     }
 
-    // 2. A tenant without an active route must not be charged. The light
-    // `hasActiveRoute` check never reads or decrypts sender credentials.
+    // 2. A tenant without an active route for the recipient's channel must not
+    // be charged: an email needs an `email_webhook` / `resend` route, a
+    // WhatsApp number a WhatsApp route. The light `hasActiveRoute` check never
+    // reads or decrypts sender credentials.
     const hasActiveRoute = await this.channels.hasActiveRoute(
       principal.tenantId,
       purpose,
+      recipient.channel,
     )
 
     if (!hasActiveRoute) {
       this.log.warn('dispatch.message.no_active_channel', {
         tenant_id: principal.tenantId,
         purpose,
+        recipient_channel: recipient.channel,
       })
-      throw new AppError('NO_ACTIVE_CHANNEL')
+      throw new AppError(
+        'NO_ACTIVE_CHANNEL',
+        noCompatibleRouteDetail(purpose, recipient.channel),
+      )
     }
 
     // 3. Reserve before persisting the message. `reserve` is atomic.
@@ -728,7 +803,7 @@ export class DispatchService {
     })
 
     const createdAt = new Date(nowMs).toISOString()
-    const recipientMasked = maskRecipient(recipient)
+    const recipientMasked = maskRecipient(recipient.address)
     const accepted: MessageAcceptedDto = {
       id: messageId,
       status: 'QUEUED',
@@ -740,9 +815,9 @@ export class DispatchService {
 
     try {
       // 4. Encrypt with explicit per-field AAD and persist atomically.
-      const recipientHash = await sha256Hex(recipient)
+      const recipientHash = await sha256Hex(recipient.address)
       const recipientEnc = await encryptAesGcm(
-        recipient,
+        recipient.address,
         this.encryptionKeyBase64,
         dispatchRecipientAad(principal.tenantId, messageId),
       )
