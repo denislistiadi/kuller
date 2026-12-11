@@ -15,8 +15,15 @@
  *   consumer in the background while this test runs it explicitly
  *   (deterministic, no race).
  * - `METRICS`: a recording Analytics Engine dataset.
- * - `globalThis.fetch`: answers ONLY `POST https://hooks.example.com/email`
- *   (the `email_webhook` receiver) and rejects any other outbound call.
+ * - `globalThis.fetch`: answers ONLY the two `email_webhook` receivers
+ *   (`POST https://hooks.example.com/email-down` -> `503`,
+ *   `POST https://hooks.example.com/email` -> `200`) and rejects any other
+ *   outbound call.
+ *
+ * The OTP goes to an email address while the OTP route order is
+ * `[mock_wa, email_webhook (down), email_webhook (ok)]`, so one run proves the
+ * recipient channel guard (the WhatsApp primary is skipped, never attempted),
+ * provider failover between the two email senders, and final delivery.
  *
  * The file also guards the committed `openapi.json` against drift.
  */
@@ -54,14 +61,16 @@ const ALLOWED_ORIGIN = 'http://localhost:3000'
 const TOPUP_IDEMPOTENCY_KEY = 'idem-e2e-topup-1'
 const OTP_IDEMPOTENCY_KEY = 'idem-e2e-otp-1'
 
-/** `0000` suffix makes `MockWaAdapter` fail with `SIMULATED_FAILURE`. */
-const OTP_RECIPIENT = '+6281234560000'
-const OTP_RECIPIENT_DIGITS = '6281234560000'
-const OTP_RECIPIENT_MASKED = '+62812*****000'
+/** Sent untrimmed and mixed-case; the API stores and delivers it normalized. */
+const OTP_RECIPIENT_INPUT = '  Budi.Santoso@Example.co.id '
+const OTP_RECIPIENT = 'budi.santoso@example.co.id'
+const OTP_RECIPIENT_MASKED = 'bu***@example.co.id'
 const OTP_CODE = '482910'
 
 const PRIMARY_SENDER_IDENTIFIER = '+6281100000001'
-const SECONDARY_SENDER_IDENTIFIER = 'otp-sender@hooks.example.com'
+const DOWN_SENDER_IDENTIFIER = 'otp-down@hooks.example.com'
+const FALLBACK_SENDER_IDENTIFIER = 'otp-sender@hooks.example.com'
+const EMAIL_WEBHOOK_DOWN_URL = 'https://hooks.example.com/email-down'
 const EMAIL_WEBHOOK_URL = 'https://hooks.example.com/email'
 const EMAIL_WEBHOOK_BEARER = 'e2e-webhook-bearer-secret'
 const EMAIL_PROVIDER_MESSAGE_ID = 'email_e2e_ok_1'
@@ -72,7 +81,8 @@ const DISPATCH_QUEUE_ENQUEUE_URL = 'https://dispatch-queue.internal/enqueue'
 const SECRET_VALUES = [
   OTP_CODE,
   OTP_RECIPIENT,
-  OTP_RECIPIENT_DIGITS,
+  'budi.santoso',
+  'Budi.Santoso',
   API_KEY,
   EMAIL_WEBHOOK_BEARER,
 ] as const
@@ -265,8 +275,9 @@ function requestUrl(input: RequestInfo | URL): string {
 }
 
 /**
- * Only the email webhook receiver is reachable. Anything else is recorded and
- * rejected so an accidental real network call fails the test loudly.
+ * Only the two email webhook receivers are reachable: the "down" one answers
+ * `503` (retryable, so the queue fails over), the other accepts. Anything else
+ * is recorded and rejected so an accidental real network call fails loudly.
  */
 function interceptOutboundFetch(): FetchInterceptor {
   const webhookCalls: WebhookCall[] = []
@@ -278,7 +289,10 @@ function interceptOutboundFetch(): FetchInterceptor {
       init?.method ?? (input instanceof Request ? input.method : 'GET')
     ).toUpperCase()
 
-    if (method !== 'POST' || url !== EMAIL_WEBHOOK_URL) {
+    if (
+      method !== 'POST' ||
+      (url !== EMAIL_WEBHOOK_URL && url !== EMAIL_WEBHOOK_DOWN_URL)
+    ) {
       unexpectedCalls.push(`${method} ${url}`)
       throw new Error(`Unexpected outbound fetch: ${method} ${url}`)
     }
@@ -290,6 +304,10 @@ function interceptOutboundFetch(): FetchInterceptor {
       headers: new Headers(init?.headers),
       body: typeof rawBody === 'string' ? JSON.parse(rawBody) : null,
     })
+
+    if (url === EMAIL_WEBHOOK_DOWN_URL) {
+      return new Response('upstream unavailable', { status: 503 })
+    }
 
     return new Response(JSON.stringify({ id: EMAIL_PROVIDER_MESSAGE_ID }), {
       status: 200,
@@ -377,6 +395,7 @@ async function createSender(testEnv: Env, input: unknown): Promise<string> {
   // `toSenderDto()` never exposes credentials.
   expect(text).not.toContain(EMAIL_WEBHOOK_BEARER)
   expect(text).not.toContain(EMAIL_WEBHOOK_URL)
+  expect(text).not.toContain(EMAIL_WEBHOOK_DOWN_URL)
 
   const body: unknown = JSON.parse(text)
   if (!isRecord(body)) throw new Error('Expected a sender object')
@@ -388,7 +407,7 @@ function sendOtp(testEnv: Env): Promise<Response> {
     testEnv,
     'POST',
     '/v1/otp/send',
-    { to: OTP_RECIPIENT, code: OTP_CODE },
+    { to: OTP_RECIPIENT_INPUT, code: OTP_CODE },
     { 'idempotency-key': OTP_IDEMPOTENCY_KEY, origin: ALLOWED_ORIGIN },
   )
 }
@@ -410,7 +429,7 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () => {
-  it('delivers through the fallback provider with zero plaintext leakage', async () => {
+  it('delivers an email OTP through the fallback email provider, skipping the WhatsApp route, with zero plaintext leakage', async () => {
     const logLines = captureConsole()
     const outbound = interceptOutboundFetch()
     const dispatchQueue = createDispatchQueueRecorder(env.DISPATCH_QUEUE)
@@ -438,7 +457,8 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
     expect(topUp.status).toBe(201)
     await expectBalance(testEnv, { availableCredits: 5, reservedCredits: 0 })
 
-    // 3) Two senders and the OTP failover order [mock_wa, email_webhook].
+    // 3) Three senders and the OTP failover order
+    //    [mock_wa, email_webhook (down), email_webhook (ok)].
     const primarySenderId = await createSender(testEnv, {
       name: 'E2E primary WhatsApp',
       providerType: 'mock_wa',
@@ -447,10 +467,21 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
       jitterMs: 0,
       credentials: {},
     })
-    const secondarySenderId = await createSender(testEnv, {
+    const downSenderId = await createSender(testEnv, {
+      name: 'E2E email (down)',
+      providerType: 'email_webhook',
+      senderIdentifier: DOWN_SENDER_IDENTIFIER,
+      baseDelayMs: 0,
+      jitterMs: 0,
+      credentials: {
+        url: EMAIL_WEBHOOK_DOWN_URL,
+        bearerToken: EMAIL_WEBHOOK_BEARER,
+      },
+    })
+    const fallbackSenderId = await createSender(testEnv, {
       name: 'E2E email fallback',
       providerType: 'email_webhook',
-      senderIdentifier: SECONDARY_SENDER_IDENTIFIER,
+      senderIdentifier: FALLBACK_SENDER_IDENTIFIER,
       baseDelayMs: 0,
       jitterMs: 0,
       credentials: { url: EMAIL_WEBHOOK_URL, bearerToken: EMAIL_WEBHOOK_BEARER },
@@ -458,14 +489,19 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
 
     const setRoutes = await apiRequest(testEnv, 'PUT', '/v1/channels/routes', {
       purpose: 'otp',
-      routes: [{ senderId: primarySenderId }, { senderId: secondarySenderId }],
+      routes: [
+        { senderId: primarySenderId },
+        { senderId: downSenderId },
+        { senderId: fallbackSenderId },
+      ],
     })
     expect(setRoutes.status).toBe(200)
     expect(await setRoutes.json()).toMatchObject({
       purpose: 'otp',
       routes: [
         { priority: 1, senderId: primarySenderId, enabled: true },
-        { priority: 2, senderId: secondarySenderId, enabled: true },
+        { priority: 2, senderId: downSenderId, enabled: true },
+        { priority: 3, senderId: fallbackSenderId, enabled: true },
       ],
     })
 
@@ -527,20 +563,34 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
     expect(state.acked).toBe(true)
     expect(state.retryOptions).toBeNull()
     expect(outbound.unexpectedCalls).toEqual([])
-    expect(outbound.webhookCalls).toHaveLength(1)
+    // The WhatsApp primary is skipped by the channel guard; only the two
+    // email receivers are called, in route order.
+    expect(outbound.webhookCalls.map((call) => call.url)).toEqual([
+      EMAIL_WEBHOOK_DOWN_URL,
+      EMAIL_WEBHOOK_URL,
+    ])
 
-    const webhookCall = outbound.webhookCalls[0]
+    const downCall = outbound.webhookCalls[0]
+    if (downCall === undefined) throw new Error('Down webhook was not called')
+    expect(downCall.headers.get('idempotency-key')).toBe(`${messageId}:1`)
+    expect(downCall.body).toMatchObject({
+      to: OTP_RECIPIENT,
+      from: DOWN_SENDER_IDENTIFIER,
+    })
+
+    const webhookCall = outbound.webhookCalls[1]
     if (webhookCall === undefined) throw new Error('Webhook was not called')
     expect(webhookCall.url).toBe(EMAIL_WEBHOOK_URL)
     expect(webhookCall.method).toBe('POST')
     expect(webhookCall.headers.get('authorization')).toBe(
       `Bearer ${EMAIL_WEBHOOK_BEARER}`,
     )
-    // Attempt 1 was the failed mock_wa send, so the receiver sees attempt 2.
+    // Attempt 1 was the failed down receiver, so the fallback sees attempt 2.
     expect(webhookCall.headers.get('idempotency-key')).toBe(`${messageId}:2`)
+    // Delivered normalized: trimmed and lowercased.
     expect(webhookCall.body).toMatchObject({
       to: OTP_RECIPIENT,
-      from: SECONDARY_SENDER_IDENTIFIER,
+      from: FALLBACK_SENDER_IDENTIFIER,
     })
     if (!isRecord(webhookCall.body)) throw new Error('Webhook body must be JSON')
     expect(readStringField(webhookCall.body, 'message')).toContain(OTP_CODE)
@@ -564,23 +614,28 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
       providerMessageId: EMAIL_PROVIDER_MESSAGE_ID,
       costCredits: 1,
       failureCode: null,
+      // No attempt for the skipped WhatsApp primary.
       attempts: [
         {
           attemptNo: 1,
-          senderId: primarySenderId,
-          providerType: 'mock_wa',
+          senderId: downSenderId,
+          providerType: 'email_webhook',
           status: 'FAILED_PROVIDER',
-          errorSummary: 'SIMULATED_FAILURE',
+          errorSummary: 'PROVIDER_SERVER_ERROR',
         },
         {
           attemptNo: 2,
-          senderId: secondarySenderId,
+          senderId: fallbackSenderId,
           providerType: 'email_webhook',
           status: 'SUCCESS',
           errorSummary: null,
         },
       ],
     })
+    if (!isRecord(detail) || !Array.isArray(detail['attempts'])) {
+      throw new Error('Expected a message detail with attempts')
+    }
+    expect(detail['attempts']).toHaveLength(2)
 
     await expectBalance(testEnv, { availableCredits: 4, reservedCredits: 0 })
 
@@ -613,6 +668,12 @@ describe('E2E: OTP send -> idempotent replay -> queue failover -> settle', () =>
     expect(
       logLines.some((line) => line.includes('queue.message.provider_failed')),
     ).toBe(true)
+    const skippedLine = logLines.find((line) =>
+      line.includes('queue.message.channel_routes_skipped'),
+    )
+    expect(skippedLine).toBeDefined()
+    expect(skippedLine).toContain(primarySenderId)
+    expect(skippedLine).toContain('"recipient_channel":"email"')
     expectNoSecrets('console output', logLines.join('\n'))
     expectNoSecrets('metrics', JSON.stringify(metrics.points))
     expectNoSecrets('queue payloads', JSON.stringify(dispatchQueue.enqueued))
