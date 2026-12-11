@@ -267,7 +267,8 @@
           "fonnte",
           "waba",
           "email_webhook",
-          "waha"
+          "waha",
+          "resend"
         ]
       },
       "Channels.SenderStatus": {
@@ -607,6 +608,71 @@
                 },
                 "required": [
                   "baseUrl",
+                  "apiKey"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "name",
+              "senderIdentifier",
+              "providerType",
+              "credentials"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              },
+              "senderIdentifier": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Phone number, email address or provider-specific identity."
+              },
+              "baseDelayMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 3000,
+                "description": "Minimum spacing between sends for this sender."
+              },
+              "jitterMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600000,
+                "default": 4000,
+                "description": "Random extra spacing added on top of baseDelayMs."
+              },
+              "dailyCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "default": 100,
+                "description": "Maximum sends per WIB day."
+              },
+              "providerType": {
+                "type": "string",
+                "enum": [
+                  "resend"
+                ]
+              },
+              "credentials": {
+                "type": "object",
+                "properties": {
+                  "apiKey": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "Resend API key (re_…) sent as Authorization: Bearer. Needs permission to send emails from the sender identifier domain."
+                  }
+                },
+                "required": [
                   "apiKey"
                 ],
                 "additionalProperties": false
@@ -1238,7 +1304,8 @@
           "fonnte",
           "waba",
           "email_webhook",
-          "waha"
+          "waha",
+          "resend"
         ]
       },
       "Dispatch.DeliveryAttemptStatus": {

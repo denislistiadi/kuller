@@ -21,6 +21,10 @@ import type { DrizzleD1Database } from 'drizzle-orm/d1'
 
 import { AppError } from '../../shared/errors'
 import {
+  providerDeliveryChannel,
+  type DeliveryChannel,
+} from './adapters/types'
+import {
   CHANNEL_PURPOSES,
   SENDER_STATUSES,
   PROVIDER_TYPES,
@@ -166,8 +170,15 @@ export interface ChannelsRepo {
    * Uses `SELECT 1` over the same route/sender join as
    * `listActiveRoutesOrdered` but never reads or decrypts `credentials_enc`,
    * keeping the HTTP `POST` path cheap and secret-free.
+   *
+   * With `channel`, only senders whose provider delivers to that channel
+   * count (e.g. `email` -> `email_webhook` / `resend`).
    */
-  hasActiveRoute(tenantId: string, purpose: ChannelPurpose): Promise<boolean>
+  hasActiveRoute(
+    tenantId: string,
+    purpose: ChannelPurpose,
+    channel?: DeliveryChannel,
+  ): Promise<boolean>
 }
 
 type SenderRow = typeof senders.$inferSelect
@@ -587,20 +598,29 @@ export class D1ChannelsRepo implements ChannelsRepo {
   async hasActiveRoute(
     tenantId: string,
     purpose: ChannelPurpose,
+    channel?: DeliveryChannel,
   ): Promise<boolean> {
+    const conditions: SQL[] = [
+      eq(channelRoutes.tenantId, tenantId),
+      eq(senders.tenantId, tenantId),
+      eq(channelRoutes.purpose, purpose),
+      eq(channelRoutes.enabled, 1),
+      eq(senders.status, 'active'),
+    ]
+
+    if (channel !== undefined) {
+      const providerTypes = PROVIDER_TYPES.filter(
+        (providerType) => providerDeliveryChannel(providerType) === channel,
+      )
+      if (providerTypes.length === 0) return false
+      conditions.push(inArray(senders.providerType, providerTypes))
+    }
+
     const [row] = await this.db
       .select({ present: sql<number>`1` })
       .from(channelRoutes)
       .innerJoin(senders, eq(channelRoutes.senderId, senders.id))
-      .where(
-        and(
-          eq(channelRoutes.tenantId, tenantId),
-          eq(senders.tenantId, tenantId),
-          eq(channelRoutes.purpose, purpose),
-          eq(channelRoutes.enabled, 1),
-          eq(senders.status, 'active'),
-        ),
-      )
+      .where(and(...conditions))
       .limit(1)
 
     return row !== undefined
