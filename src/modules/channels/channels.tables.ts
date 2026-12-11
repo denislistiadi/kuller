@@ -21,6 +21,7 @@ export const PROVIDER_TYPES = [
   'waba',
   'email_webhook',
   'waha',
+  'resend',
 ] as const
 export type ProviderType = (typeof PROVIDER_TYPES)[number]
 

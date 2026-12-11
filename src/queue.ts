@@ -32,6 +32,13 @@
  *   released.
  * - Right before `adapter.send()` the active-sender write doubles as a status
  *   guard: if the message became terminal meanwhile, nothing is sent.
+ * - Channel guard: a recipient is only handed to providers of its own channel
+ *   (WhatsApp numbers -> WhatsApp providers, email addresses ->
+ *   `email_webhook` / `resend`). Incompatible routes are skipped before pacing: no pacer
+ *   slot, no provider call and no `delivery_attempts` row. When no compatible
+ *   route is left the message is `FAILED` with `CHANNEL_MISMATCH`; a stored
+ *   recipient that matches neither channel fails closed with
+ *   `INVALID_RECIPIENT`. `routeIndex` indexes the compatible routes.
  *
  * Zero-leak invariants: recipients, OTP codes, message text, ciphertext and
  * sender credentials are never logged, never written to `delivery_attempts`
@@ -51,13 +58,16 @@ import type {
 import type { Services } from './env'
 import {
   createProviderAdapter,
+  providerDeliveryChannel,
   type ActiveRouteWithCredentials,
+  type DeliveryChannel,
   type ProviderAdapter,
   type ProviderSendResult,
   type ProviderType,
 } from './modules/channels'
 import {
   decryptDispatchMessage,
+  recipientDeliveryChannel,
   renderDispatchText,
   type DispatchMessagePayload,
   type DispatchPurpose,
@@ -105,6 +115,8 @@ const DEFAULT_QUEUE_MAX_ATTEMPTS = 4
 const FAILURE_PAYLOAD_UNAVAILABLE = 'PAYLOAD_UNAVAILABLE'
 const FAILURE_DECRYPT = 'DECRYPT_FAILED'
 const FAILURE_NO_ACTIVE_CHANNEL = 'NO_ACTIVE_CHANNEL'
+const FAILURE_INVALID_RECIPIENT = 'INVALID_RECIPIENT'
+const FAILURE_CHANNEL_MISMATCH = 'CHANNEL_MISMATCH'
 const FAILURE_PACER_UNAVAILABLE = 'PACER_UNAVAILABLE'
 const FAILURE_PACER_EXHAUSTED = 'PACER_EXHAUSTED'
 const FAILURE_ALL_ROUTES_FAILED = 'ALL_ROUTES_FAILED'
@@ -634,6 +646,32 @@ function isQueueDisposition(
   return 'action' in value
 }
 
+interface ChannelRoutePartition {
+  /** Routes whose provider delivers to the recipient channel, order kept. */
+  readonly compatible: readonly ActiveRouteWithCredentials[]
+  /** Sender ids skipped because their provider serves another channel. */
+  readonly skippedSenderIds: readonly string[]
+}
+
+/** Keep only routes whose provider can reach the recipient's channel. */
+function partitionRoutesByChannel(
+  routes: readonly ActiveRouteWithCredentials[],
+  recipientChannel: DeliveryChannel,
+): ChannelRoutePartition {
+  const compatible: ActiveRouteWithCredentials[] = []
+  const skippedSenderIds: string[] = []
+
+  for (const route of routes) {
+    if (providerDeliveryChannel(route.providerType) === recipientChannel) {
+      compatible.push(route)
+    } else {
+      skippedSenderIds.push(route.senderId)
+    }
+  }
+
+  return { compatible, skippedSenderIds }
+}
+
 async function orchestrateMessage(
   message: Message<unknown>,
   env: Env,
@@ -703,12 +741,35 @@ async function orchestrateMessage(
     })
   }
 
-  const routes = await services.channels.listActiveRoutesWithCredentials(
+  // The recipient was validated on the send path; anything that matches
+  // neither channel now must never reach a provider of either kind.
+  const recipientChannel = recipientDeliveryChannel(decryptedRecipient)
+
+  if (recipientChannel === null) {
+    log.error('queue.message.invalid_recipient', {
+      error_code: FAILURE_INVALID_RECIPIENT,
+    })
+    return finalizeFailedMessage({
+      env,
+      services,
+      job,
+      purpose: payload.purpose,
+      log,
+      costCredits: payload.costCredits,
+      failureCode: FAILURE_INVALID_RECIPIENT,
+      senderId: payload.activeSenderId,
+      providerType: 'unknown',
+      attemptCount: previousAttempts,
+      latencyMs: 0,
+    })
+  }
+
+  const activeRoutes = await services.channels.listActiveRoutesWithCredentials(
     job.tenantId,
     payload.purpose,
   )
 
-  if (routes.length === 0) {
+  if (activeRoutes.length === 0) {
     log.error('queue.message.no_active_channel', {
       error_code: FAILURE_NO_ACTIVE_CHANNEL,
     })
@@ -720,6 +781,43 @@ async function orchestrateMessage(
       log,
       costCredits: payload.costCredits,
       failureCode: FAILURE_NO_ACTIVE_CHANNEL,
+      senderId: payload.activeSenderId,
+      providerType: 'unknown',
+      attemptCount: previousAttempts,
+      latencyMs: 0,
+    })
+  }
+
+  // Channel guard: skipped routes never touch the pacer, the provider or the
+  // attempt log, so a WhatsApp number cannot leak to an email webhook (or an
+  // email address to a WhatsApp gateway) even during failover.
+  const { compatible: routes, skippedSenderIds } = partitionRoutesByChannel(
+    activeRoutes,
+    recipientChannel,
+  )
+
+  if (skippedSenderIds.length > 0) {
+    log.info('queue.message.channel_routes_skipped', {
+      recipient_channel: recipientChannel,
+      skipped_sender_ids: skippedSenderIds,
+      skipped_count: skippedSenderIds.length,
+      reason: FAILURE_CHANNEL_MISMATCH,
+    })
+  }
+
+  if (routes.length === 0) {
+    log.error('queue.message.channel_mismatch', {
+      error_code: FAILURE_CHANNEL_MISMATCH,
+      recipient_channel: recipientChannel,
+    })
+    return finalizeFailedMessage({
+      env,
+      services,
+      job,
+      purpose: payload.purpose,
+      log,
+      costCredits: payload.costCredits,
+      failureCode: FAILURE_CHANNEL_MISMATCH,
       senderId: payload.activeSenderId,
       providerType: 'unknown',
       attemptCount: previousAttempts,

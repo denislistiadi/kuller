@@ -6,11 +6,16 @@
  * deliberately secret-free: ciphertext, recipient hashes, raw phone numbers
  * and OTP codes never leave the service through an HTTP mapper.
  *
- * OTP request shape (PRD §5.1): `to` must be an Indonesian E.164 WhatsApp
- * number (`^\+628[1-9][0-9]{7,11}$`), `code` is 4–8 digits and `ttlSeconds` is
- * capped at 300. The notification body accepts `text` (the canonical field
+ * OTP request shape (PRD §5.1): `to` must be either an Indonesian E.164
+ * WhatsApp number (`^\+628[1-9][0-9]{7,11}$`) or an email address (trimmed,
+ * lowercased, at most 254 characters), `code` is 4–8 digits and `ttlSeconds`
+ * is capped at 300. The notification body accepts `text` (the canonical field
  * used by provider adapters) and `message` as a compatible alias; exactly one
  * value is required.
+ *
+ * The recipient kind decides which senders may deliver it: WhatsApp numbers
+ * only go to WhatsApp providers, email addresses only to email providers
+ * (`email_webhook`, `resend`).
  */
 
 import { z } from '@hono/zod-openapi'
@@ -29,6 +34,19 @@ import {
 /** PRD §4.3: Indonesian E.164 mobile number. */
 export const INDONESIAN_WHATSAPP_NUMBER_PATTERN =
   /^\+628[1-9][0-9]{7,11}$/
+
+/**
+ * Pragmatic email address shape: a dot-atom local part limited to
+ * `A-Z a-z 0-9 _ ' + -`, then at least two DNS labels with a letter-led TLD.
+ * Mixed case is accepted here because the schema lowercases before checking;
+ * the stored and delivered address is always lowercase. Keep in sync with
+ * `EMAIL_RECIPIENT_PATTERN` in `dispatch.service.ts`.
+ */
+export const EMAIL_RECIPIENT_PATTERN =
+  /^[A-Za-z0-9_'+-]+(?:\.[A-Za-z0-9_'+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])$/
+
+/** RFC 5321 path limit for a full address. */
+export const MAX_EMAIL_RECIPIENT_LENGTH = 254
 
 const MAX_IDEMPOTENCY_KEY_LENGTH = 256
 const MAX_MESSAGE_ID_LENGTH = 128
@@ -66,6 +84,24 @@ const indonesianWhatsAppNumberSchema = z
     'Recipient must be an Indonesian WhatsApp number in +628… E.164 format',
   )
 
+const emailRecipientSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(MAX_EMAIL_RECIPIENT_LENGTH)
+  .regex(EMAIL_RECIPIENT_PATTERN, 'Recipient must be a valid email address')
+  .openapi({ format: 'email' })
+
+const RECIPIENT_ERROR_MESSAGE = `Recipient must be an Indonesian WhatsApp number in +628… E.164 format or an email address of at most ${MAX_EMAIL_RECIPIENT_LENGTH} characters`
+
+const RECIPIENT_DESCRIPTION = `Recipient: an Indonesian WhatsApp number in +628… E.164 format, or an email address (trimmed and lowercased, at most ${MAX_EMAIL_RECIPIENT_LENGTH} characters). WhatsApp numbers are delivered only through WhatsApp senders, email addresses only through email senders (email_webhook, resend).`
+
+/** `to` of both send endpoints: WhatsApp number OR email address. */
+const recipientSchema = z.union(
+  [indonesianWhatsAppNumberSchema, emailRecipientSchema],
+  { error: RECIPIENT_ERROR_MESSAGE },
+)
+
 const otpCodeSchema = z
   .string()
   .trim()
@@ -83,9 +119,7 @@ const messageTextSchema = z
 /** Body of `POST /v1/otp/send`. */
 export const sendOtpRequestSchema = z
   .strictObject({
-    to: indonesianWhatsAppNumberSchema.describe(
-      'Recipient WhatsApp number in +628… E.164 format.',
-    ),
+    to: recipientSchema.describe(RECIPIENT_DESCRIPTION),
     code: otpCodeSchema.describe(
       'One-time code delivered to the recipient. Never logged or returned.',
     ),
@@ -102,9 +136,7 @@ export const sendOtpRequestSchema = z
 /** Body of `POST /v1/messages/send`. */
 export const sendMessageRequestSchema = z
   .strictObject({
-    to: indonesianWhatsAppNumberSchema.describe(
-      'Recipient WhatsApp number in +628… E.164 format.',
-    ),
+    to: recipientSchema.describe(RECIPIENT_DESCRIPTION),
     text: messageTextSchema
       .optional()
       .describe('Notification body. Provide exactly one of text/message.'),

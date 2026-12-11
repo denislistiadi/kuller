@@ -28,6 +28,7 @@ import {
   type ProviderAdapter,
   type ProviderMessageRequest,
   type ProviderSendResult,
+  type ProviderType,
 } from './modules/channels'
 import {
   handleQueueBatch,
@@ -217,7 +218,8 @@ interface SeedSenderInput {
   readonly id: string
   readonly tenantId: string
   readonly credentials: unknown
-  readonly providerType?: 'mock_wa' | 'waha'
+  readonly providerType?: 'mock_wa' | 'waha' | 'email_webhook' | 'resend'
+  readonly senderIdentifier?: string
   readonly baseDelayMs?: number
   readonly jitterMs?: number
   readonly dailyCap?: number
@@ -238,7 +240,7 @@ async function seedSender(input: SeedSenderInput): Promise<void> {
       input.tenantId,
       `Sender ${input.id}`,
       input.providerType ?? 'mock_wa',
-      SENDER_IDENTIFIER,
+      input.senderIdentifier ?? SENDER_IDENTIFIER,
       credentialsEnc,
       input.baseDelayMs ?? 0,
       input.jitterMs ?? 0,
@@ -1481,6 +1483,348 @@ describe('queue consumer (T15)', () => {
   })
 
   // -------------------------------------------------------------------------
+  // 2c. Resend provider (real adapter, mocked HTTP)
+  // -------------------------------------------------------------------------
+
+  describe('resend sender', () => {
+    const RESEND_API_KEY = 're_queue_secret_api_key'
+    const RESEND_FROM = 'Kuller OTP <otp@mail.example.com>'
+    const RESEND_EMAIL_TO = 'budi.santoso@example.co.id'
+    const RESEND_ID = '49a3999c-0ce1-4ea6-ab68-afcd6dc2e794'
+    const FALLBACK_WEBHOOK_URL = 'https://hooks.example.com/email'
+
+    interface ResendHttpCall {
+      readonly url: string
+      readonly authorization: string | null
+      readonly userAgent: string | null
+      readonly idempotencyKey: string | null
+      readonly body: Record<string, unknown>
+    }
+
+    /**
+     * Production adapters from the real registry with outbound HTTP replaced:
+     * `api.resend.com` answers through `resend`, any other URL (the
+     * `email_webhook` fallback receiver) answers `200 { id: "webhook_ok" }`.
+     */
+    function resendHttp(resend: () => Response | Promise<Response>): {
+      readonly options: QueueHandlerOptions
+      readonly calls: ResendHttpCall[]
+    } {
+      const calls: ResendHttpCall[] = []
+      const fetchImpl: FetchImplementation = async (input, init) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url
+        const headers = new Headers(init?.headers)
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}'
+        const parsed: unknown = JSON.parse(rawBody)
+        calls.push({
+          url,
+          authorization: headers.get('authorization'),
+          userAgent: headers.get('user-agent'),
+          idempotencyKey: headers.get('idempotency-key'),
+          body: isRecord(parsed) ? parsed : {},
+        })
+
+        if (url === 'https://api.resend.com/emails') return resend()
+        return new Response(JSON.stringify({ id: 'webhook_ok' }), {
+          status: 200,
+          headers: JSON_HEADERS,
+        })
+      }
+
+      return {
+        options: {
+          createAdapter: (providerType) =>
+            createProviderAdapter(providerType, { fetchImpl }),
+        },
+        calls,
+      }
+    }
+
+    async function seedResendRoutes(input: {
+      readonly tenantId: string
+      readonly purpose: 'otp' | 'notification'
+      readonly resendId: string
+      readonly fallbackId?: string
+    }): Promise<void> {
+      await seedTenant(input.tenantId, 5)
+      await seedSender({
+        id: input.resendId,
+        tenantId: input.tenantId,
+        providerType: 'resend',
+        senderIdentifier: RESEND_FROM,
+        credentials: { apiKey: RESEND_API_KEY },
+      })
+      await seedRoute({
+        id: `${input.resendId}-route`,
+        tenantId: input.tenantId,
+        purpose: input.purpose,
+        priority: 1,
+        senderId: input.resendId,
+      })
+
+      if (input.fallbackId !== undefined) {
+        await seedSender({
+          id: input.fallbackId,
+          tenantId: input.tenantId,
+          providerType: 'email_webhook',
+          senderIdentifier: 'otp@hooks.example.com',
+          credentials: { url: FALLBACK_WEBHOOK_URL, bearerToken: SENDER_SECRET },
+        })
+        await seedRoute({
+          id: `${input.fallbackId}-route`,
+          tenantId: input.tenantId,
+          purpose: input.purpose,
+          priority: 2,
+          senderId: input.fallbackId,
+        })
+      }
+    }
+
+    function expectNoSecretsInLogs(lines: readonly CapturedLogLine[]): void {
+      const serialized = JSON.stringify(lines)
+      for (const secret of [
+        RESEND_API_KEY,
+        RESEND_EMAIL_TO,
+        'budi.santoso',
+        OTP_CODE,
+        NOTIF_TEXT,
+        SENDER_SECRET,
+      ]) {
+        expect(serialized).not.toContain(secret)
+      }
+    }
+
+    it.each([
+      {
+        purpose: 'otp',
+        queueName: 'kuller-otp-queue',
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+        subject: 'Kode Verifikasi OTP',
+      },
+      {
+        purpose: 'notification',
+        queueName: 'kuller-notif-queue',
+        payload: { text: NOTIF_TEXT },
+        isSensitive: false,
+        subject: 'Notifikasi',
+      },
+    ] as const)(
+      'delivers an email $purpose through Resend and records provider_type resend',
+      async ({ purpose, queueName, payload, isSensitive, subject }) => {
+        const tenantId = `ten_queue_resend_${purpose}`
+        const resendId = `sender-queue-resend-${purpose}`
+        const messageId = `msg-queue-resend-${purpose}`
+        const metrics = withMetricsRecorder()
+        const lines = captureStructuredLogs()
+        const http = resendHttp(
+          () =>
+            new Response(JSON.stringify({ id: RESEND_ID }), {
+              status: 200,
+              headers: JSON_HEADERS,
+            }),
+        )
+
+        await seedResendRoutes({ tenantId, purpose, resendId })
+        await seedMessage({
+          messageId,
+          tenantId,
+          purpose,
+          recipient: RESEND_EMAIL_TO,
+          payload,
+          isSensitive,
+        })
+
+        const { message, state } = createFakeMessage(
+          messageJob({ tenantId, messageId, purpose }),
+        )
+        await handleQueueBatch(
+          createBatch([message], queueName),
+          metrics.env,
+          http.options,
+        )
+
+        assertAcked(state)
+
+        expect(http.calls).toHaveLength(1)
+        const call = http.calls[0]
+        expect(call?.url).toBe('https://api.resend.com/emails')
+        expect(call?.authorization).toBe(`Bearer ${RESEND_API_KEY}`)
+        expect(call?.userAgent).toBeTruthy()
+        expect(call?.idempotencyKey).toBe(`${messageId}:1`)
+        expect(call?.body['from']).toBe(RESEND_FROM)
+        expect(call?.body['to']).toEqual([RESEND_EMAIL_TO])
+        expect(call?.body['subject']).toBe(subject)
+        expect(String(call?.body['text'])).toContain(
+          purpose === 'otp' ? OTP_CODE : NOTIF_TEXT,
+        )
+
+        const stored = await readMessage(messageId)
+        expect(stored).toMatchObject({
+          status: 'SENT',
+          provider_message_id: RESEND_ID,
+          active_sender_id: resendId,
+          failure_code: null,
+        })
+        if (isSensitive) {
+          expect(stored?.recipient_enc).toBeNull()
+          expect(stored?.payload_enc).toBeNull()
+        }
+
+        // `delivery_attempts.provider_type` CHECK accepts `resend` (0007).
+        expect(await readAttempts(messageId)).toEqual([
+          expect.objectContaining({
+            attempt_no: 1,
+            sender_id: resendId,
+            provider_type: 'resend',
+            status: 'SUCCESS',
+            error_summary: null,
+          }),
+        ])
+        expect(await readWallet(tenantId)).toEqual({
+          available_credits: 4,
+          reserved_credits: 0,
+        })
+        expect(metrics.points[0]?.blobs).toEqual([
+          tenantId,
+          purpose,
+          'resend',
+          'SENT',
+        ])
+        expectNoSecretsInLogs(lines)
+        expect(JSON.stringify(metrics.points)).not.toContain(RESEND_EMAIL_TO)
+      },
+    )
+
+    it('puts a resend sender answering 429 into cooldown and fails over to an email_webhook fallback', async () => {
+      const tenantId = 'ten_queue_resend_429'
+      const resendId = 'sender-queue-resend-429'
+      const fallbackId = 'sender-queue-resend-429-fallback'
+      const messageId = 'msg-queue-resend-429'
+      const lines = captureStructuredLogs()
+      const http = resendHttp(
+        () =>
+          new Response(
+            JSON.stringify({
+              statusCode: 429,
+              name: 'daily_quota_exceeded',
+              message: `quota exceeded for ${RESEND_EMAIL_TO} key=${RESEND_API_KEY}`,
+            }),
+            { status: 429, headers: { ...JSON_HEADERS, 'retry-after': '30' } },
+          ),
+      )
+
+      await seedResendRoutes({ tenantId, purpose: 'otp', resendId, fallbackId })
+      await seedMessage({
+        messageId,
+        tenantId,
+        purpose: 'otp',
+        recipient: RESEND_EMAIL_TO,
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+      })
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+      )
+      await handleQueueBatch(createBatch([message]), env, http.options)
+
+      assertAcked(state)
+      expect(http.calls.map((call) => call.url)).toEqual([
+        'https://api.resend.com/emails',
+        FALLBACK_WEBHOOK_URL,
+      ])
+
+      expect(await readMessage(messageId)).toMatchObject({
+        status: 'SENT',
+        active_sender_id: fallbackId,
+        provider_message_id: 'webhook_ok',
+      })
+
+      const attempts = await readAttempts(messageId)
+      expect(attempts).toHaveLength(2)
+      expect(attempts[0]).toMatchObject({
+        attempt_no: 1,
+        sender_id: resendId,
+        provider_type: 'resend',
+        status: 'FAILED_PROVIDER',
+        error_summary: 'RATE_LIMITED',
+      })
+      expect(attempts[1]).toMatchObject({
+        attempt_no: 2,
+        sender_id: fallbackId,
+        provider_type: 'email_webhook',
+        status: 'SUCCESS',
+      })
+
+      expect((await readPacerStatus(resendId)).cooldownUntilMs).toBeGreaterThan(
+        Date.now(),
+      )
+      expect(await readWallet(tenantId)).toEqual({
+        available_credits: 4,
+        reserved_credits: 0,
+      })
+      expectNoSecretsInLogs(lines)
+      expect(JSON.stringify(lines)).not.toContain('daily_quota_exceeded')
+    })
+
+    it('fails over without cooldown when Resend rejects the sender domain with 403', async () => {
+      const tenantId = 'ten_queue_resend_403'
+      const resendId = 'sender-queue-resend-403'
+      const fallbackId = 'sender-queue-resend-403-fallback'
+      const messageId = 'msg-queue-resend-403'
+      const lines = captureStructuredLogs()
+      const http = resendHttp(
+        () =>
+          new Response(
+            JSON.stringify({
+              statusCode: 403,
+              name: 'validation_error',
+              message: 'The mail.example.com domain is not verified.',
+            }),
+            { status: 403, headers: JSON_HEADERS },
+          ),
+      )
+
+      await seedResendRoutes({ tenantId, purpose: 'otp', resendId, fallbackId })
+      await seedMessage({
+        messageId,
+        tenantId,
+        purpose: 'otp',
+        recipient: RESEND_EMAIL_TO,
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+      })
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+      )
+      await handleQueueBatch(createBatch([message]), env, http.options)
+
+      assertAcked(state)
+      expect(await readMessage(messageId)).toMatchObject({
+        status: 'SENT',
+        active_sender_id: fallbackId,
+      })
+      expect((await readAttempts(messageId))[0]).toMatchObject({
+        sender_id: resendId,
+        provider_type: 'resend',
+        status: 'FAILED_PROVIDER',
+        error_summary: 'INVALID_CREDENTIALS',
+      })
+      // A permanent rejection is not a rate limit: no pacer cooldown.
+      expect((await readPacerStatus(resendId)).cooldownUntilMs).toBe(0)
+      expectNoSecretsInLogs(lines)
+      expect(JSON.stringify(lines)).not.toContain('not verified')
+    })
+  })
+
+  // -------------------------------------------------------------------------
   // 3. Every route fails
   // -------------------------------------------------------------------------
 
@@ -1609,6 +1953,359 @@ describe('queue consumer (T15)', () => {
     expect(attempts[0]).toMatchObject({
       status: 'TIMEOUT',
       error_summary: 'TIMEOUT',
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // Recipient channel guard (email <-> email_webhook, WhatsApp <-> WA)
+  // -------------------------------------------------------------------------
+
+  describe('recipient channel guard', () => {
+    const EMAIL_TO = 'budi.santoso@example.co.id'
+    const EMAIL_LOCAL_PART = 'budi.santoso'
+    const EMAIL_SENDER_IDENTIFIER = 'otp@hooks.example.com'
+
+    interface RecordedSend {
+      readonly providerType: ProviderType
+      readonly to: string
+      readonly sender: string
+    }
+
+    /**
+     * Adapter seam recording which provider received which recipient. Types in
+     * `failing` answer a retryable `SIMULATED_FAILURE`; all others succeed.
+     */
+    function recordingAdapters(failing: readonly ProviderType[] = []): {
+      readonly options: QueueHandlerOptions
+      readonly sends: RecordedSend[]
+    } {
+      const sends: RecordedSend[] = []
+      return {
+        sends,
+        options: {
+          createAdapter: (providerType): ProviderAdapter => ({
+            send: async (
+              request: ProviderMessageRequest,
+            ): Promise<ProviderSendResult> => {
+              sends.push({
+                providerType,
+                to: request.to,
+                sender: request.sender,
+              })
+              return failing.includes(providerType)
+                ? {
+                    ok: false,
+                    retryable: true,
+                    reason: 'SIMULATED_FAILURE',
+                    latencyMs: 1,
+                  }
+                : {
+                    ok: true,
+                    providerMessageId: `${providerType}_ok`,
+                    latencyMs: 1,
+                  }
+            },
+          }),
+        },
+      }
+    }
+
+    /** Route order: WhatsApp (`mock_wa`) first, then `email_webhook`. */
+    async function seedMixedRoutes(input: {
+      readonly tenantId: string
+      readonly purpose: 'otp' | 'notification'
+      readonly whatsAppId?: string
+      readonly emailId?: string
+    }): Promise<void> {
+      await seedTenant(input.tenantId, 5)
+      let priority = 1
+
+      if (input.whatsAppId !== undefined) {
+        await seedSender({
+          id: input.whatsAppId,
+          tenantId: input.tenantId,
+          credentials: { simulate: 'success' },
+        })
+        await seedRoute({
+          id: `${input.whatsAppId}-route`,
+          tenantId: input.tenantId,
+          purpose: input.purpose,
+          priority,
+          senderId: input.whatsAppId,
+        })
+        priority += 1
+      }
+
+      if (input.emailId !== undefined) {
+        await seedSender({
+          id: input.emailId,
+          tenantId: input.tenantId,
+          providerType: 'email_webhook',
+          senderIdentifier: EMAIL_SENDER_IDENTIFIER,
+          credentials: {
+            url: 'https://hooks.example.com/email',
+            bearerToken: SENDER_SECRET,
+          },
+        })
+        await seedRoute({
+          id: `${input.emailId}-route`,
+          tenantId: input.tenantId,
+          purpose: input.purpose,
+          priority,
+          senderId: input.emailId,
+        })
+      }
+    }
+
+    it.each([
+      {
+        purpose: 'otp',
+        queueName: 'kuller-otp-queue',
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+      },
+      {
+        purpose: 'notification',
+        queueName: 'kuller-notif-queue',
+        payload: { text: NOTIF_TEXT },
+        isSensitive: false,
+      },
+    ] as const)(
+      'delivers an email $purpose only through email_webhook and skips WhatsApp routes without an attempt or pacer slot',
+      async ({ purpose, queueName, payload, isSensitive }) => {
+        const tenantId = `ten_queue_email_${purpose}`
+        const whatsAppId = `sender-queue-email-${purpose}-wa`
+        const emailId = `sender-queue-email-${purpose}-email`
+        const messageId = `msg-queue-email-${purpose}`
+        const metrics = withMetricsRecorder()
+        const logs = captureStructuredLogs()
+        const adapters = recordingAdapters()
+
+        await seedMixedRoutes({ tenantId, purpose, whatsAppId, emailId })
+        await seedMessage({
+          messageId,
+          tenantId,
+          purpose,
+          recipient: EMAIL_TO,
+          payload,
+          isSensitive,
+        })
+
+        const { message, state } = createFakeMessage(
+          messageJob({ tenantId, messageId, purpose }),
+        )
+        await handleQueueBatch(
+          createBatch([message], queueName),
+          metrics.env,
+          adapters.options,
+        )
+
+        assertAcked(state)
+        expect(adapters.sends).toEqual([
+          {
+            providerType: 'email_webhook',
+            to: EMAIL_TO,
+            sender: EMAIL_SENDER_IDENTIFIER,
+          },
+        ])
+
+        const stored = await readMessage(messageId)
+        expect(stored).toMatchObject({
+          status: 'SENT',
+          provider_message_id: 'email_webhook_ok',
+          active_sender_id: emailId,
+          failure_code: null,
+        })
+        if (isSensitive) {
+          expect(stored?.recipient_enc).toBeNull()
+          expect(stored?.payload_enc).toBeNull()
+        } else {
+          expect(stored?.recipient_enc).not.toBeNull()
+        }
+
+        // The WhatsApp primary is neither attempted nor paced.
+        const attempts = await readAttempts(messageId)
+        expect(attempts).toEqual([
+          expect.objectContaining({
+            attempt_no: 1,
+            sender_id: emailId,
+            provider_type: 'email_webhook',
+            status: 'SUCCESS',
+          }),
+        ])
+        expect((await readPacerStatus(whatsAppId)).dailySentCount).toBe(0)
+        expect((await readPacerStatus(emailId)).dailySentCount).toBe(1)
+
+        expect((await readLedger(messageId)).map((e) => e.entry_type)).toEqual([
+          'RESERVE',
+          'SETTLE',
+        ])
+        expect(metrics.points[0]?.blobs).toEqual([
+          tenantId,
+          purpose,
+          'email_webhook',
+          'SENT',
+        ])
+
+        expect(
+          findLog(logs, 'queue.message.channel_routes_skipped')?.fields,
+        ).toMatchObject({
+          recipient_channel: 'email',
+          skipped_sender_ids: [whatsAppId],
+          skipped_count: 1,
+          reason: 'CHANNEL_MISMATCH',
+        })
+        const serialized = JSON.stringify([logs, metrics.points])
+        expect(serialized).not.toContain(EMAIL_TO)
+        expect(serialized).not.toContain(EMAIL_LOCAL_PART)
+        expect(serialized).not.toContain(SENDER_SECRET)
+      },
+    )
+
+    it('never hands a WhatsApp number to an email_webhook sender: FAILED with CHANNEL_MISMATCH', async () => {
+      const tenantId = 'ten_queue_wa_to_email'
+      const emailId = 'sender-queue-wa-to-email'
+      const messageId = 'msg-queue-wa-to-email'
+      const metrics = withMetricsRecorder()
+      const logs = captureStructuredLogs()
+      const adapters = recordingAdapters()
+
+      await seedMixedRoutes({ tenantId, purpose: 'otp', emailId })
+      await seedMessage({
+        messageId,
+        tenantId,
+        purpose: 'otp',
+        recipient: OTP_TO,
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+      })
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+      )
+      await handleQueueBatch(createBatch([message]), metrics.env, adapters.options)
+
+      assertAcked(state)
+      expect(adapters.sends).toEqual([])
+
+      expect(await readMessage(messageId)).toMatchObject({
+        status: 'FAILED',
+        failure_code: 'CHANNEL_MISMATCH',
+        recipient_enc: null,
+        payload_enc: null,
+      })
+      expect(await readAttempts(messageId)).toEqual([])
+      expect((await readPacerStatus(emailId)).dailySentCount).toBe(0)
+      expect(await readWallet(tenantId)).toEqual({
+        available_credits: 5,
+        reserved_credits: 0,
+      })
+      expect((await readLedger(messageId)).map((e) => e.entry_type)).toEqual([
+        'RESERVE',
+        'RELEASE',
+      ])
+      expect(metrics.points[0]?.blobs).toEqual([
+        tenantId,
+        'otp',
+        'unknown',
+        'FAILED',
+      ])
+      expect(
+        findLog(logs, 'queue.message.channel_mismatch')?.fields,
+      ).toMatchObject({
+        error_code: 'CHANNEL_MISMATCH',
+        recipient_channel: 'whatsapp',
+      })
+      expect(JSON.stringify(logs)).not.toContain('628123456789')
+    })
+
+    it('does not fail over from a failing WhatsApp primary to an email_webhook fallback', async () => {
+      const tenantId = 'ten_queue_wa_no_email_failover'
+      const whatsAppId = 'sender-queue-wa-no-email-failover-wa'
+      const emailId = 'sender-queue-wa-no-email-failover-email'
+      const messageId = 'msg-queue-wa-no-email-failover'
+      const adapters = recordingAdapters(['mock_wa'])
+
+      await seedMixedRoutes({ tenantId, purpose: 'otp', whatsAppId, emailId })
+      await seedMessage({
+        messageId,
+        tenantId,
+        purpose: 'otp',
+        recipient: OTP_TO,
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+      })
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+      )
+      await handleQueueBatch(createBatch([message]), env, adapters.options)
+
+      assertAcked(state)
+      expect(adapters.sends).toEqual([
+        { providerType: 'mock_wa', to: OTP_TO, sender: SENDER_IDENTIFIER },
+      ])
+      expect(await readMessage(messageId)).toMatchObject({
+        status: 'FAILED',
+        failure_code: 'SIMULATED_FAILURE',
+        active_sender_id: whatsAppId,
+      })
+      expect(await readAttempts(messageId)).toEqual([
+        expect.objectContaining({
+          attempt_no: 1,
+          sender_id: whatsAppId,
+          provider_type: 'mock_wa',
+          status: 'FAILED_PROVIDER',
+        }),
+      ])
+      expect(await readWallet(tenantId)).toEqual({
+        available_credits: 5,
+        reserved_credits: 0,
+      })
+    })
+
+    it('fails closed with INVALID_RECIPIENT when the stored recipient matches no channel', async () => {
+      const tenantId = 'ten_queue_invalid_recipient'
+      const messageId = 'msg-queue-invalid-recipient'
+      const logs = captureStructuredLogs()
+      const adapters = recordingAdapters()
+
+      await seedMixedRoutes({
+        tenantId,
+        purpose: 'otp',
+        whatsAppId: 'sender-queue-invalid-recipient-wa',
+        emailId: 'sender-queue-invalid-recipient-email',
+      })
+      // Un-normalized legacy shape: neither `+628…` nor an email address.
+      await seedMessage({
+        messageId,
+        tenantId,
+        purpose: 'otp',
+        recipient: '08123456789',
+        payload: { code: OTP_CODE, ttlSeconds: 300 },
+        isSensitive: true,
+      })
+
+      const { message, state } = createFakeMessage(
+        messageJob({ tenantId, messageId }),
+      )
+      await handleQueueBatch(createBatch([message]), env, adapters.options)
+
+      assertAcked(state)
+      expect(adapters.sends).toEqual([])
+      expect(await readMessage(messageId)).toMatchObject({
+        status: 'FAILED',
+        failure_code: 'INVALID_RECIPIENT',
+        recipient_enc: null,
+        payload_enc: null,
+      })
+      expect(await readAttempts(messageId)).toEqual([])
+      expect(await readWallet(tenantId)).toEqual({
+        available_credits: 5,
+        reserved_credits: 0,
+      })
+      expect(findLog(logs, 'queue.message.invalid_recipient')).toBeDefined()
+      expect(JSON.stringify(logs)).not.toContain('08123456789')
     })
   })
 

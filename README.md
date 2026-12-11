@@ -50,7 +50,7 @@ It is made of five domain modules under `src/modules/<name>/`:
 
 ### Provider adapters
 
-`POST /v1/channels/senders` accepts five `providerType` values. Credentials are validated per provider,
+`POST /v1/channels/senders` accepts six `providerType` values. Credentials are validated per provider,
 encrypted before storage, and never returned by the API.
 
 | Provider | Credentials | Outbound behavior |
@@ -59,12 +59,26 @@ encrypted before storage, and never returned by the API.
 | `fonnte` | `{ token }` | `POST https://api.fonnte.com/send` with the token as `Authorization`. |
 | `email_webhook` | `{ url, bearerToken? }` | JSON payload to a public HTTPS endpoint, optional bearer token. |
 | `waha` | `{ baseUrl, apiKey, session? }` | `POST {baseUrl}/api/sendText` with `X-Api-Key`; `baseUrl` must be public HTTPS, `session` defaults to `default`. |
+| `resend` | `{ apiKey }` | `POST https://api.resend.com/emails` with `Authorization: Bearer <apiKey>`; body `{ from, to: [to], subject, text }`. No relay Worker needed. |
 | `waba` | Any JSON object | No adapter yet: `PROVIDER_NOT_IMPLEMENTED` (non-retryable, fails over). |
 
 WAHA recipients may be a phone number (`+62812...`, normalized to `<digits>@c.us`) or a supported JID
 (`@c.us`, `@s.whatsapp.net`, `@lid`). `429` puts the sender in cooldown and fails over; `401`/`403` are
-permanent `INVALID_CREDENTIALS`; `5xx`, timeouts and network errors are retryable. Inbound WAHA webhooks are
-not wired: `/webhooks/inbound/{provider}` still covers `mock_wa`, `fonnte`, `waba` and `email_webhook` only.
+permanent `INVALID_CREDENTIALS`; `5xx`, timeouts and network errors are retryable.
+
+`resend` serves the email channel like `email_webhook`: email recipients are only delivered through these
+two providers, and WhatsApp numbers never reach them. The sender identifier is the `from` address
+(`noreply@example.com` or `Name <noreply@example.com>`) and must belong to a domain verified in Resend.
+The subject is `Kode Verifikasi OTP` when the text contains an OTP keyword plus a 4–8 digit code, otherwise
+`Notifikasi`. Every request sends a fixed `User-Agent` (Resend answers `403` without one) and forwards the
+per-attempt idempotency key as `Idempotency-Key` (up to 256 characters). `429` (rate limit or quota) puts
+the sender in cooldown and fails over; `401`/`403` (invalid key, unverified domain) are permanent
+`INVALID_CREDENTIALS`; other `4xx` (`409` idempotency conflict, `422`) are `PROVIDER_REJECTED`; `5xx`,
+timeouts and network errors are retryable. Resend error bodies are never read, so the key, recipient and
+text cannot leak into logs.
+
+Inbound WAHA and Resend webhooks are not wired: `/webhooks/inbound/{provider}` still covers `mock_wa`,
+`fonnte`, `waba` and `email_webhook` only.
 
 ## Pluggable Queue Driver (`QUEUE_DRIVER`)
 

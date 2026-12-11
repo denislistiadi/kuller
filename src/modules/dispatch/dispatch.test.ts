@@ -30,7 +30,11 @@ import {
 } from '../../shared/errors'
 import type { LogFields, Logger, LogLevel } from '../../shared/log'
 import { createRouter } from '../../shared/router'
-import { ChannelsService, D1ChannelsRepo } from '../channels'
+import {
+  ChannelsService,
+  D1ChannelsRepo,
+  type DeliveryChannel,
+} from '../channels'
 import { D1IdentityRepo, IdentityService } from '../identity'
 import {
   D1LedgerRepo,
@@ -46,6 +50,8 @@ import {
   dispatchPayloadAad,
   dispatchRecipientAad,
   dispatchRoutes,
+  maskRecipient,
+  recipientDeliveryChannel,
   renderDispatchText,
   type CreateMessageWithIdempotencyInput,
   type CreateMessageWithIdempotencyResult,
@@ -64,6 +70,11 @@ import {
   type SendOtpInput,
   type TerminalMessageStatus,
 } from './index'
+import {
+  MAX_EMAIL_RECIPIENT_LENGTH,
+  sendMessageRequestSchema,
+  sendOtpRequestSchema,
+} from './dispatch.schemas'
 
 const ISO_NOW = '2026-12-03T00:00:00.000Z'
 const UUID_PATTERN =
@@ -79,6 +90,29 @@ const OTP_CODE = '123456'
 const NOTIF_TO = '+628987654321'
 const NOTIF_TEXT = 'Pesanan Anda sedang dikirim'
 const TRACEPARENT = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'
+
+/** Raw email input (untrimmed, mixed case) and its normalized/masked forms. */
+const EMAIL_TO_INPUT = '  Budi.Santoso@Example.CO.id '
+const EMAIL_TO = 'budi.santoso@example.co.id'
+const EMAIL_TO_MASKED = 'bu***@example.co.id'
+const EMAIL_LOCAL_PART = 'budi.santoso'
+
+/** Malformed recipients that must be rejected with `422 VALIDATION`. */
+const INVALID_EMAIL_RECIPIENTS: readonly string[] = [
+  'budi@',
+  '@example.com',
+  'budi@localhost',
+  'budi..santoso@example.com',
+  '.budi@example.com',
+  'budi.@example.com',
+  'budi santoso@example.com',
+  'budi@@example.com',
+  'budi@exa_mple.com',
+  'budi@-example.com',
+  'budi@example.123',
+  'budi<script>@example.com',
+  `${'a'.repeat(MAX_EMAIL_RECIPIENT_LENGTH - 11)}@example.com`,
+]
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -474,16 +508,21 @@ class FakeDispatchRepo implements DispatchRepo {
 
 class FakeChannels {
   hasRoute = true
+  /** Recipient channels with no active route; overrides `hasRoute`. */
+  readonly missingChannels = new Set<DeliveryChannel>()
   readonly calls: Array<{
     tenantId: string
     purpose: DispatchPurpose
+    channel: DeliveryChannel | undefined
   }> = []
 
   async hasActiveRoute(
     tenantId: string,
     purpose: DispatchPurpose,
+    channel?: DeliveryChannel,
   ): Promise<boolean> {
-    this.calls.push({ tenantId, purpose })
+    this.calls.push({ tenantId, purpose, channel })
+    if (channel !== undefined && this.missingChannels.has(channel)) return false
     return this.hasRoute
   }
 }
@@ -609,6 +648,7 @@ describe('DispatchService sends (unit)', () => {
     expect(channelCall).toEqual({
       tenantId: PRINCIPAL.tenantId,
       purpose: 'otp',
+      channel: 'whatsapp',
     })
 
     const reserveCall = ledger.reserveCalls[0]
@@ -1170,6 +1210,295 @@ describe('DispatchService validation (unit)', () => {
   })
 })
 
+describe('DispatchService email recipients (unit)', () => {
+  it('sends an OTP to a normalized email address and stores it hashed, encrypted and masked', async () => {
+    const { repo, channels, ledger, queue, entries, service } = createHarness()
+
+    const result = await service.sendOtp(
+      PRINCIPAL,
+      'idem-email-otp-1',
+      { to: EMAIL_TO_INPUT, code: OTP_CODE, ttlSeconds: 300 },
+      'req-email-otp-1',
+    )
+
+    expect(result).toMatchObject({ status: 202, replayed: false })
+    expect(result.body.recipientMasked).toBe(EMAIL_TO_MASKED)
+    // Pre-check asks for an email-capable route only.
+    expect(channels.calls).toEqual([
+      { tenantId: PRINCIPAL.tenantId, purpose: 'otp', channel: 'email' },
+    ])
+    expect(ledger.reserveCalls).toHaveLength(1)
+
+    const createCall = repo.createCalls[0]
+    if (createCall === undefined) throw new Error('Expected a message insert')
+    expect(createCall.input.message).toMatchObject({
+      purpose: 'otp',
+      recipientMasked: EMAIL_TO_MASKED,
+      isSensitive: true,
+    })
+    expect(createCall.input.message.recipientHash).toBe(
+      await sha256Hex(EMAIL_TO),
+    )
+    expect(
+      await decryptAesGcm(
+        createCall.input.message.recipientEnc,
+        TEST_ENCRYPTION_KEY,
+        dispatchRecipientAad(PRINCIPAL.tenantId, result.body.id),
+      ),
+    ).toBe(EMAIL_TO)
+    // The idempotency hash is computed over the normalized address.
+    expect(createCall.input.idempotency.requestHash).toBe(
+      await otpRequestHash({ to: EMAIL_TO, code: OTP_CODE, ttlSeconds: 300 }),
+    )
+    expect(queue.otpJobs).toHaveLength(1)
+    expect(queue.notifJobs).toHaveLength(0)
+
+    // Zero-leak: logs, queue jobs and the 202 body never carry the address.
+    const leakSurface = JSON.stringify([entries, queue.otpJobs, result.body])
+    for (const secret of [EMAIL_TO, EMAIL_LOCAL_PART, 'Budi.Santoso', OTP_CODE]) {
+      expect(leakSurface).not.toContain(secret)
+    }
+  })
+
+  it('sends a notification to an email address through the notification queue', async () => {
+    const { repo, channels, queue, service } = createHarness()
+
+    const result = await service.sendMessage(
+      PRINCIPAL,
+      'idem-email-notif-1',
+      { to: EMAIL_TO, text: NOTIF_TEXT },
+      'req-email-notif-1',
+    )
+
+    expect(result.status).toBe(202)
+    expect(result.body.recipientMasked).toBe(EMAIL_TO_MASKED)
+    expect(channels.calls).toEqual([
+      {
+        tenantId: PRINCIPAL.tenantId,
+        purpose: 'notification',
+        channel: 'email',
+      },
+    ])
+    expect(repo.createCalls[0]?.input.message).toMatchObject({
+      purpose: 'notification',
+      isSensitive: false,
+      recipientMasked: EMAIL_TO_MASKED,
+    })
+    expect(queue.notifJobs).toHaveLength(1)
+    expect(JSON.stringify(queue.notifJobs)).not.toContain(EMAIL_LOCAL_PART)
+  })
+
+  it('replays the same idempotent request when only the email casing or spacing differs', async () => {
+    const { ledger, queue, service } = createHarness()
+
+    const first = await service.sendMessage(
+      PRINCIPAL,
+      'idem-email-case',
+      { to: 'Budi.Santoso@Example.co.id', text: NOTIF_TEXT },
+      'req-email-case-1',
+    )
+    const replay = await service.sendMessage(
+      PRINCIPAL,
+      'idem-email-case',
+      { to: ` ${EMAIL_TO} `, text: NOTIF_TEXT },
+      'req-email-case-2',
+    )
+
+    expect(first.replayed).toBe(false)
+    expect(replay.replayed).toBe(true)
+    expect(replay.body).toEqual(first.body)
+    expect(ledger.reserveCalls).toHaveLength(1)
+    expect(queue.notifJobs).toHaveLength(1)
+  })
+
+  it('rejects an email with NO_ACTIVE_CHANNEL when no email_webhook route is active', async () => {
+    const { channels, ledger, repo, queue, entries, service } = createHarness()
+    channels.missingChannels.add('email')
+
+    const rejection = service.sendOtp(
+      PRINCIPAL,
+      'idem-email-no-route',
+      { to: EMAIL_TO, code: OTP_CODE, ttlSeconds: 300 },
+      'req-email-no-route',
+    )
+    await expect(rejection).rejects.toMatchObject({
+      code: 'NO_ACTIVE_CHANNEL',
+      status: 422,
+    })
+    await expect(rejection).rejects.toHaveProperty(
+      'detail',
+      expect.stringContaining('email_webhook'),
+    )
+
+    expect(ledger.reserveCalls).toHaveLength(0)
+    expect(repo.createCalls).toHaveLength(0)
+    expect(queue.otpJobs).toHaveLength(0)
+    expect(
+      entries.find(
+        (entry) => entry.msg === 'dispatch.message.no_active_channel',
+      )?.fields,
+    ).toMatchObject({
+      tenant_id: PRINCIPAL.tenantId,
+      purpose: 'otp',
+      recipient_channel: 'email',
+    })
+    expect(JSON.stringify(entries)).not.toContain(EMAIL_LOCAL_PART)
+
+    // WhatsApp numbers for the same tenant are unaffected.
+    await expect(
+      service.sendOtp(PRINCIPAL, 'idem-wa-still-ok', OTP_INPUT, 'req-wa-ok'),
+    ).resolves.toMatchObject({ status: 202 })
+  })
+
+  it('rejects a WhatsApp number with NO_ACTIVE_CHANNEL when only email routes are active', async () => {
+    const { channels, ledger, service } = createHarness()
+    channels.missingChannels.add('whatsapp')
+
+    const rejection = service.sendMessage(
+      PRINCIPAL,
+      'idem-wa-no-route',
+      NOTIF_INPUT,
+      'req-wa-no-route',
+    )
+    await expect(rejection).rejects.toMatchObject({
+      code: 'NO_ACTIVE_CHANNEL',
+      status: 422,
+    })
+    await expect(rejection).rejects.toHaveProperty(
+      'detail',
+      expect.stringContaining('WhatsApp'),
+    )
+    expect(channels.calls[0]).toMatchObject({ channel: 'whatsapp' })
+    expect(ledger.reserveCalls).toHaveLength(0)
+
+    await expect(
+      service.sendMessage(
+        PRINCIPAL,
+        'idem-email-still-ok',
+        { to: EMAIL_TO, text: NOTIF_TEXT },
+        'req-email-ok',
+      ),
+    ).resolves.toMatchObject({ status: 202 })
+  })
+
+  it('rejects malformed email recipients with VALIDATION before any billable work', async () => {
+    const { channels, ledger, repo, service } = createHarness()
+
+    for (const to of INVALID_EMAIL_RECIPIENTS) {
+      await expect(
+        service.sendOtp(
+          PRINCIPAL,
+          'idem-invalid-email',
+          { to, code: OTP_CODE, ttlSeconds: 300 },
+          'req-invalid-email',
+        ),
+        to,
+      ).rejects.toMatchObject({ code: 'VALIDATION', status: 422 })
+      await expect(
+        service.sendMessage(
+          PRINCIPAL,
+          'idem-invalid-email',
+          { to, text: NOTIF_TEXT },
+          'req-invalid-email',
+        ),
+        to,
+      ).rejects.toMatchObject({ code: 'VALIDATION', status: 422 })
+    }
+
+    expect(channels.calls).toHaveLength(0)
+    expect(ledger.reserveCalls).toHaveLength(0)
+    expect(repo.createCalls).toHaveLength(0)
+  })
+})
+
+describe('maskRecipient (unit)', () => {
+  it.each([
+    ['abcdef@domain.com', 'ab***@domain.com'],
+    ['abcd@domain.com', 'ab***@domain.com'],
+    ['abc@domain.com', 'a***@domain.com'],
+    ['ab@domain.com', 'a***@domain.com'],
+    ['a@domain.com', '***@domain.com'],
+    [EMAIL_TO_INPUT, EMAIL_TO_MASKED],
+    [OTP_TO, '+62812****789'],
+    [NOTIF_TO, '+62898****321'],
+  ])('masks %j as %j', (input, expected) => {
+    expect(maskRecipient(input)).toBe(expected)
+  })
+
+  it('uses a fixed-width mask so the local-part length never leaks', () => {
+    expect(maskRecipient(`ab${'c'.repeat(60)}@x.io`)).toBe('ab***@x.io')
+    expect(maskRecipient('abcd@x.io')).toBe('ab***@x.io')
+    expect(maskRecipient(EMAIL_TO)).not.toContain(EMAIL_LOCAL_PART)
+  })
+})
+
+describe('recipientDeliveryChannel (unit)', () => {
+  it('classifies WhatsApp numbers and email addresses, and nothing else', () => {
+    expect(recipientDeliveryChannel(OTP_TO)).toBe('whatsapp')
+    expect(recipientDeliveryChannel(EMAIL_TO)).toBe('email')
+
+    for (const value of [
+      '',
+      'not-a-recipient',
+      '08123456789',
+      '+14155550100',
+      '+62812345',
+      ...INVALID_EMAIL_RECIPIENTS,
+    ]) {
+      expect(recipientDeliveryChannel(value), value).toBeNull()
+    }
+  })
+})
+
+describe('send request schemas: recipient (unit)', () => {
+  it('lowercases and trims email recipients and keeps WhatsApp numbers', () => {
+    expect(
+      sendOtpRequestSchema.parse({ to: EMAIL_TO_INPUT, code: OTP_CODE }),
+    ).toEqual({ to: EMAIL_TO, code: OTP_CODE, ttlSeconds: 300 })
+    expect(
+      sendMessageRequestSchema.parse({ to: ` ${NOTIF_TO} `, text: NOTIF_TEXT }),
+    ).toEqual({ to: NOTIF_TO, text: NOTIF_TEXT })
+    expect(
+      sendMessageRequestSchema.parse({ to: EMAIL_TO_INPUT, text: NOTIF_TEXT }),
+    ).toEqual({ to: EMAIL_TO, text: NOTIF_TEXT })
+  })
+
+  it(`accepts an email of exactly ${MAX_EMAIL_RECIPIENT_LENGTH} characters and rejects one longer`, () => {
+    const maxLength = `${'a'.repeat(MAX_EMAIL_RECIPIENT_LENGTH - 12)}@example.com`
+    expect(maxLength).toHaveLength(MAX_EMAIL_RECIPIENT_LENGTH)
+
+    expect(
+      sendOtpRequestSchema.safeParse({ to: maxLength, code: OTP_CODE }).success,
+    ).toBe(true)
+    expect(
+      sendOtpRequestSchema.safeParse({ to: `a${maxLength}`, code: OTP_CODE })
+        .success,
+    ).toBe(false)
+  })
+
+  it('reports one `to` issue with an actionable message for malformed recipients', () => {
+    for (const to of [
+      ...INVALID_EMAIL_RECIPIENTS,
+      '08123456789',
+      '+14155550100',
+      42,
+      null,
+    ]) {
+      const result = sendOtpRequestSchema.safeParse({ to, code: OTP_CODE })
+      expect(result.success, String(to)).toBe(false)
+      if (result.success) continue
+
+      expect(result.error.issues).toEqual([
+        expect.objectContaining({
+          path: ['to'],
+          code: 'invalid_union',
+          message: expect.stringContaining('email address'),
+        }),
+      ])
+    }
+  })
+})
+
 describe('DispatchService getMessage (unit)', () => {
   it('returns a tenant-owned message with its attempts', async () => {
     const harness = createHarness()
@@ -1469,6 +1798,8 @@ const KEY_ID_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1'
 const KEY_ID_REVOKED = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4'
 
 const SENDER_A = 'sender-a'
+const SENDER_A_EMAIL = 'sender-a-email'
+const SENDER_B_EMAIL = 'sender-b-email'
 const SENDER_SECRET = 'sender-secret-token-never-log'
 const ROUTE_A_OTP = 'route-a-otp'
 const ROUTE_A_NOTIF = 'route-a-notif'
@@ -1730,6 +2061,8 @@ async function seedSender(input: {
   id: string
   tenantId: string
   credentials?: unknown
+  providerType?: 'mock_wa' | 'email_webhook' | 'resend'
+  senderIdentifier?: string
 }): Promise<void> {
   const credentialsEnc = await encryptAesGcm(
     JSON.stringify(input.credentials ?? { simulate: 'success' }),
@@ -1744,8 +2077,8 @@ async function seedSender(input: {
       input.id,
       input.tenantId,
       `Sender ${input.id}`,
-      'mock_wa',
-      '+628111111111',
+      input.providerType ?? 'mock_wa',
+      input.senderIdentifier ?? '+628111111111',
       credentialsEnc,
       3000,
       4000,
@@ -2424,6 +2757,275 @@ describe('Dispatch HTTP & D1 integration', () => {
       env,
     )
     expect(missingText.status).toBe(422)
+
+    expect(await countMessages(TENANT_A)).toBe(0)
+    expect(await countIdempotencyKeys(TENANT_A)).toBe(0)
+    expect(queueControl.otpJobs).toHaveLength(0)
+    expect(queueControl.notifJobs).toHaveLength(0)
+    expect(await selectWallet(TENANT_A)).toEqual({
+      available_credits: 5,
+      reserved_credits: 0,
+    })
+  })
+
+  it('accepts OTP and notification sends to an email address through an email_webhook route', async () => {
+    const consoleSpies = (['debug', 'info', 'warn', 'error'] as const).map(
+      (level) => vi.spyOn(console, level).mockImplementation(() => {}),
+    )
+
+    await seedSender({
+      id: SENDER_A_EMAIL,
+      tenantId: TENANT_A,
+      providerType: 'email_webhook',
+      senderIdentifier: 'otp@hooks.example.com',
+      credentials: {
+        url: 'https://hooks.example.com/email',
+        bearerToken: SENDER_SECRET,
+      },
+    })
+    await seedRoute({
+      id: 'route-a-otp-email',
+      tenantId: TENANT_A,
+      purpose: 'otp',
+      priority: 2,
+      senderId: SENDER_A_EMAIL,
+    })
+    await seedRoute({
+      id: 'route-a-notif-email',
+      tenantId: TENANT_A,
+      purpose: 'notification',
+      priority: 2,
+      senderId: SENDER_A_EMAIL,
+    })
+
+    const otp = await testApp.request(
+      '/v1/otp/send',
+      postInit(
+        KEY_A,
+        { to: EMAIL_TO_INPUT, code: OTP_CODE },
+        'idem-http-email-otp',
+      ),
+      env,
+    )
+    expect(otp.status).toBe(202)
+    const otpBody = await readJson<MessageAcceptedBody>(otp)
+    expect(otpBody).toMatchObject({
+      status: 'QUEUED',
+      recipientMasked: EMAIL_TO_MASKED,
+    })
+
+    const row = await selectMessage(otpBody.id)
+    if (row === null) throw new Error('Expected a persisted message')
+    expect(row).toMatchObject({
+      tenant_id: TENANT_A,
+      purpose: 'otp',
+      recipient_hash: await sha256Hex(EMAIL_TO),
+      recipient_masked: EMAIL_TO_MASKED,
+      is_sensitive: 1,
+      status: 'QUEUED',
+    })
+    expect(row.recipient_enc).not.toContain(EMAIL_LOCAL_PART)
+    expect(
+      await decryptAesGcm(
+        row.recipient_enc ?? '',
+        env.OTP_ENC_KEY,
+        dispatchRecipientAad(TENANT_A, otpBody.id),
+      ),
+    ).toBe(EMAIL_TO)
+    expect(
+      (await selectIdempotency(TENANT_A, 'idem-http-email-otp'))?.request_hash,
+    ).toBe(
+      await otpRequestHash({ to: EMAIL_TO, code: OTP_CODE, ttlSeconds: 300 }),
+    )
+
+    const notif = await testApp.request(
+      '/v1/messages/send',
+      postInit(
+        KEY_A,
+        { to: EMAIL_TO, text: NOTIF_TEXT },
+        'idem-http-email-notif',
+      ),
+      env,
+    )
+    expect(notif.status).toBe(202)
+    const notifBody = await readJson<MessageAcceptedBody>(notif)
+    expect(notifBody.recipientMasked).toBe(EMAIL_TO_MASKED)
+    expect((await selectMessage(notifBody.id))?.is_sensitive).toBe(0)
+
+    expect(queueControl.otpJobs).toHaveLength(1)
+    expect(queueControl.notifJobs).toHaveLength(1)
+    expect(await selectWallet(TENANT_A)).toEqual({
+      available_credits: 3,
+      reserved_credits: 2,
+    })
+
+    // Zero-leak: responses, queue jobs and logs never carry the address.
+    const logOutput = consoleSpies
+      .flatMap((spy) => spy.mock.calls)
+      .map((args) => JSON.stringify(args))
+      .join('\n')
+    const leakSurface = JSON.stringify([
+      otpBody,
+      notifBody,
+      queueControl.otpJobs,
+      queueControl.notifJobs,
+      logOutput,
+    ])
+    for (const secret of [EMAIL_TO, EMAIL_LOCAL_PART, 'Budi.Santoso', OTP_CODE]) {
+      expect(leakSurface).not.toContain(secret)
+    }
+  })
+
+  it('accepts an email send when the only email route is a resend sender, never a WhatsApp number', async () => {
+    // TENANT_B starts without routes: a single resend sender is enough for an
+    // email recipient, while a WhatsApp number is still refused.
+    await seedSender({
+      id: SENDER_B_EMAIL,
+      tenantId: TENANT_B,
+      providerType: 'resend',
+      senderIdentifier: 'Kuller OTP <otp@mail.example.com>',
+      credentials: { apiKey: SENDER_SECRET },
+    })
+    await seedRoute({
+      id: 'route-b-otp-resend',
+      tenantId: TENANT_B,
+      purpose: 'otp',
+      priority: 1,
+      senderId: SENDER_B_EMAIL,
+    })
+
+    const email = await testApp.request(
+      '/v1/otp/send',
+      postInit(KEY_B, { to: EMAIL_TO, code: OTP_CODE }, 'idem-http-email-resend'),
+      env,
+    )
+    expect(email.status).toBe(202)
+    const emailBody = await readJson<MessageAcceptedBody>(email)
+    expect(emailBody).toMatchObject({
+      status: 'QUEUED',
+      recipientMasked: EMAIL_TO_MASKED,
+    })
+
+    const whatsApp = await testApp.request(
+      '/v1/otp/send',
+      postInit(KEY_B, OTP_BODY, 'idem-http-wa-over-resend'),
+      env,
+    )
+    expect(whatsApp.status).toBe(422)
+    expect(await readJson<ProblemBody>(whatsApp)).toMatchObject({
+      code: 'NO_ACTIVE_CHANNEL',
+      status: 422,
+    })
+
+    expect(queueControl.otpJobs).toHaveLength(1)
+    expect(await countMessages(TENANT_B)).toBe(1)
+    expect(await selectWallet(TENANT_B)).toEqual({
+      available_credits: 4,
+      reserved_credits: 1,
+    })
+  })
+
+  it('rejects a recipient whose channel has no active route with NO_ACTIVE_CHANNEL', async () => {
+    // TENANT_A only routes a WhatsApp (mock_wa) sender: an email is refused
+    // before any credit is reserved instead of being sent over WhatsApp.
+    const emailOverWhatsApp = await testApp.request(
+      '/v1/otp/send',
+      postInit(
+        KEY_A,
+        { to: EMAIL_TO, code: OTP_CODE },
+        'idem-http-email-mismatch',
+      ),
+      env,
+    )
+    expect(emailOverWhatsApp.status).toBe(422)
+    const emailProblem = await readJson<ProblemBody>(emailOverWhatsApp)
+    expect(emailProblem).toMatchObject({
+      code: 'NO_ACTIVE_CHANNEL',
+      status: 422,
+    })
+    expect(emailProblem.detail).toContain('email_webhook')
+    expect(emailProblem.detail).toContain('resend')
+    expect(JSON.stringify(emailProblem)).not.toContain(EMAIL_LOCAL_PART)
+
+    // TENANT_B only routes an email_webhook sender: a WhatsApp number is
+    // refused, while an email address goes through.
+    await seedSender({
+      id: SENDER_B_EMAIL,
+      tenantId: TENANT_B,
+      providerType: 'email_webhook',
+      senderIdentifier: 'otp@hooks.example.com',
+      credentials: { url: 'https://hooks.example.com/email' },
+    })
+    await seedRoute({
+      id: 'route-b-otp-email',
+      tenantId: TENANT_B,
+      purpose: 'otp',
+      priority: 1,
+      senderId: SENDER_B_EMAIL,
+    })
+
+    const whatsAppOverEmail = await testApp.request(
+      '/v1/otp/send',
+      postInit(KEY_B, OTP_BODY, 'idem-http-wa-mismatch'),
+      env,
+    )
+    expect(whatsAppOverEmail.status).toBe(422)
+    const waProblem = await readJson<ProblemBody>(whatsAppOverEmail)
+    expect(waProblem).toMatchObject({ code: 'NO_ACTIVE_CHANNEL', status: 422 })
+    expect(waProblem.detail).toContain('WhatsApp')
+    expect(JSON.stringify(waProblem)).not.toContain(OTP_TO)
+
+    const emailOverEmail = await testApp.request(
+      '/v1/otp/send',
+      postInit(KEY_B, { to: EMAIL_TO, code: OTP_CODE }, 'idem-http-email-b'),
+      env,
+    )
+    expect(emailOverEmail.status).toBe(202)
+
+    expect(await countMessages(TENANT_A)).toBe(0)
+    expect(await countIdempotencyKeys(TENANT_A)).toBe(0)
+    expect(await selectWallet(TENANT_A)).toEqual({
+      available_credits: 5,
+      reserved_credits: 0,
+    })
+    expect(await countMessages(TENANT_B)).toBe(1)
+    expect(await selectWallet(TENANT_B)).toEqual({
+      available_credits: 4,
+      reserved_credits: 1,
+    })
+    expect(queueControl.otpJobs).toHaveLength(1)
+  })
+
+  it('rejects malformed email recipients with 422 VALIDATION on both send endpoints', async () => {
+    for (const [index, to] of INVALID_EMAIL_RECIPIENTS.entries()) {
+      const otp = await testApp.request(
+        '/v1/otp/send',
+        postInit(KEY_A, { to, code: OTP_CODE }, `idem-http-bad-email-otp-${index}`),
+        env,
+      )
+      expect(otp.status, to).toBe(422)
+      const problem = await readJson<ProblemBody>(otp)
+      expect(problem, to).toMatchObject({ code: 'VALIDATION', status: 422 })
+      expect(problem.errors, to).toEqual([
+        expect.objectContaining({ path: 'to', code: 'invalid_union' }),
+      ])
+      // The rejected input is never echoed back.
+      expect(JSON.stringify(problem)).not.toContain(to)
+
+      const notif = await testApp.request(
+        '/v1/messages/send',
+        postInit(
+          KEY_A,
+          { to, text: NOTIF_TEXT },
+          `idem-http-bad-email-notif-${index}`,
+        ),
+        env,
+      )
+      expect(notif.status, to).toBe(422)
+      expect(await readJson<ProblemBody>(notif), to).toMatchObject({
+        code: 'VALIDATION',
+      })
+    }
 
     expect(await countMessages(TENANT_A)).toBe(0)
     expect(await countIdempotencyKeys(TENANT_A)).toBe(0)

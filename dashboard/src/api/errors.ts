@@ -168,7 +168,7 @@ export function describeError(
         message: detail,
         hint:
           error.code === 'NO_ACTIVE_CHANNEL'
-            ? 'Atur minimal satu sender aktif di halaman Routing untuk purpose ini.'
+            ? 'Atur sender aktif yang cocok di halaman Routing untuk purpose ini: sender WhatsApp untuk nomor +628…, sender email (email_webhook atau resend) untuk alamat email.'
             : null,
       }
     case 429:

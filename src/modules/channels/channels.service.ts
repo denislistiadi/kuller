@@ -15,6 +15,7 @@ import type { Principal } from '../../shared/authz'
 import { decryptAesGcm, encryptAesGcm } from '../../shared/crypto'
 import { AppError } from '../../shared/errors'
 import type { Logger } from '../../shared/log'
+import type { DeliveryChannel } from './adapters/types'
 import type {
   ChannelPurpose,
   ChannelRouteRecord,
@@ -199,13 +200,15 @@ export class ChannelsService {
    * Cheap availability check for the synchronous send pre-check.
    *
    * Delegates to the repository's `SELECT 1`; credentials are never read or
-   * decrypted on this path.
+   * decrypted on this path. With `channel`, only routes whose provider can
+   * deliver to that recipient channel count.
    */
   async hasActiveRoute(
     tenantId: string,
     purpose: ChannelPurpose,
+    channel?: DeliveryChannel,
   ): Promise<boolean> {
-    return this.repo.hasActiveRoute(tenantId, purpose)
+    return this.repo.hasActiveRoute(tenantId, purpose, channel)
   }
 
   /**

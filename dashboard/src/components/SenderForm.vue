@@ -28,6 +28,7 @@ const LIMITS = {
   bearerToken: 1024,
   wahaApiKey: 1024,
   wahaSession: 128,
+  resendApiKey: 1024,
 } as const
 
 const PROVIDER_HINTS: Readonly<Record<ProviderType, string>> = {
@@ -35,6 +36,7 @@ const PROVIDER_HINTS: Readonly<Record<ProviderType, string>> = {
   fonnte: 'Token device Fonnte dikirim sebagai header Authorization.',
   waha: 'Instance WAHA publik (https). Host privat/internal ditolak oleh API.',
   email_webhook: 'Payload email dikirim sebagai JSON ke URL HTTPS publik Anda.',
+  resend: 'Email dikirim langsung lewat Resend API — tanpa Worker relay tambahan.',
   waba: 'Credentials WABA berupa object bebas (key/value).',
 }
 
@@ -55,14 +57,28 @@ const emailBearerToken = ref('')
 const wahaBaseUrl = ref('')
 const wahaApiKey = ref('')
 const wahaSession = ref('default')
+const resendApiKey = ref('')
 let pairSeq = 0
 const wabaPairs = ref<Array<{ id: number; key: string; value: string }>>([])
 
 const submitting = ref(false)
 const error = shallowRef<unknown>(null)
 
-const identifierPlaceholder = computed(() =>
-  providerType.value === 'email_webhook' ? 'noreply@example.com' : '+6281234567890',
+const identifierPlaceholder = computed(() => {
+  switch (providerType.value) {
+    case 'email_webhook':
+      return 'noreply@example.com'
+    case 'resend':
+      return 'Acme <noreply@acme.com>'
+    default:
+      return '+6281234567890'
+  }
+})
+
+const identifierHelp = computed(() =>
+  providerType.value === 'resend'
+    ? 'Alamat pengirim (from) dari domain yang sudah diverifikasi di Resend. Format Nama <email@domain> didukung.'
+    : 'Nomor telepon, alamat email, atau identitas khusus provider.',
 )
 
 function clearCredentials(): void {
@@ -73,6 +89,7 @@ function clearCredentials(): void {
   wahaBaseUrl.value = ''
   wahaApiKey.value = ''
   wahaSession.value = 'default'
+  resendApiKey.value = ''
   wabaPairs.value = []
 }
 
@@ -141,6 +158,8 @@ function buildRequest(): CreateSenderRequest {
           session: wahaSession.value.trim() || 'default',
         },
       }
+    case 'resend':
+      return { ...base, providerType: 'resend', credentials: { apiKey: resendApiKey.value.trim() } }
     case 'waba':
       return {
         ...base,
@@ -241,7 +260,7 @@ async function submit(): Promise<void> {
             :placeholder="identifierPlaceholder"
           />
           <p v-if="fieldError('senderIdentifier')" class="field-error">{{ fieldError('senderIdentifier') }}</p>
-          <p v-else class="help">Nomor telepon, alamat email, atau identitas khusus provider.</p>
+          <p v-else class="help">{{ identifierHelp }}</p>
         </div>
       </fieldset>
 
@@ -354,6 +373,22 @@ async function submit(): Promise<void> {
                   <label class="label" for="cred-waha-session">Session</label>
                   <input id="cred-waha-session" v-model="wahaSession" class="input num text-[13px]" :maxlength="LIMITS.wahaSession" placeholder="default" />
                 </div>
+              </div>
+            </template>
+
+            <template v-else-if="providerType === 'resend'">
+              <div>
+                <label class="label" for="cred-resend-key">Resend API key</label>
+                <SecretInput
+                  id="cred-resend-key"
+                  v-model="resendApiKey"
+                  required
+                  :maxlength="LIMITS.resendApiKey"
+                  placeholder="re_…"
+                  :invalid="Boolean(fieldError('credentials.apiKey'))"
+                />
+                <p v-if="fieldError('credentials.apiKey')" class="field-error">{{ fieldError('credentials.apiKey') }}</p>
+                <p v-else class="help">Gunakan key dengan izin <em>Sending access</em>. Dikirim sebagai header Authorization: Bearer.</p>
               </div>
             </template>
 

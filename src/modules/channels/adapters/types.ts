@@ -28,6 +28,40 @@ export type ProviderType =
   | 'waba'
   | 'email_webhook'
   | 'waha'
+  | 'resend'
+
+/**
+ * The kind of recipient address a provider can deliver to. A recipient is only
+ * ever handed to a provider of the same channel: a WhatsApp number never
+ * reaches an email provider (`email_webhook`, `resend`) and an email address
+ * never reaches a WhatsApp gateway.
+ */
+export type DeliveryChannel = 'whatsapp' | 'email'
+
+/**
+ * Exhaustive `ProviderType -> DeliveryChannel` map. Adding a provider to the
+ * union without classifying it here is a compile error. A corrupt runtime value
+ * falls through as itself, which matches no channel, so callers comparing the
+ * result with a recipient channel fail closed.
+ */
+export function providerDeliveryChannel(
+  providerType: ProviderType,
+): DeliveryChannel {
+  switch (providerType) {
+    case 'mock_wa':
+    case 'fonnte':
+    case 'waba':
+    case 'waha':
+      return 'whatsapp'
+    case 'email_webhook':
+    case 'resend':
+      return 'email'
+    default: {
+      const unreachable: never = providerType
+      return unreachable
+    }
+  }
+}
 
 /** Closed, PII-free failure vocabulary shared by every adapter. */
 export type ProviderFailureReason =

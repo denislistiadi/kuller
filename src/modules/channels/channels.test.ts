@@ -35,7 +35,18 @@ import { EmailWebhookAdapter } from './adapters/email-webhook.adapter'
 import { FonnteAdapter } from './adapters/fonnte.adapter'
 import { MockWaAdapter } from './adapters/mock-wa.adapter'
 import { createProviderAdapter } from './adapters/registry'
-import { parsePublicHttpsBaseUrl } from './adapters/types'
+import {
+  RESEND_NOTIFICATION_SUBJECT,
+  RESEND_OTP_SUBJECT,
+  RESEND_SEND_EMAIL_URL,
+  RESEND_USER_AGENT,
+  ResendAdapter,
+  resendSubjectFor,
+} from './adapters/resend.adapter'
+import {
+  parsePublicHttpsBaseUrl,
+  providerDeliveryChannel,
+} from './adapters/types'
 import { toWahaChatId, WahaAdapter } from './adapters/waha.adapter'
 import type {
   ProviderFailureReason,
@@ -1616,8 +1627,390 @@ describe('WahaAdapter (unit)', () => {
   })
 })
 
+describe('ResendAdapter (unit)', () => {
+  const RESEND_API_KEY = 're_resend_api_key_must_not_leak'
+  const RESEND_TO = 'budi.santoso@example.co.id'
+  const RESEND_FROM = 'Kuller OTP <otp@mail.example.com>'
+  const RESEND_OTP_TEXT =
+    'Kode OTP Anda adalah 918273. Berlaku selama 5 menit. Jangan bagikan kode ini kepada siapa pun.'
+  const RESEND_ID = '49a3999c-0ce1-4ea6-ab68-afcd6dc2e794'
+
+  function resendRequest(
+    overrides: Partial<ProviderMessageRequest> = {},
+  ): ProviderMessageRequest {
+    return providerRequest({
+      to: RESEND_TO,
+      text: RESEND_OTP_TEXT,
+      sender: RESEND_FROM,
+      credentials: { apiKey: RESEND_API_KEY },
+      ...overrides,
+    })
+  }
+
+  function callUrl(call: FetchCall): string {
+    const input = call.input
+    if (typeof input === 'string') return input
+    if (input instanceof URL) return input.toString()
+    return input.url
+  }
+
+  function expectNoLeak(result: unknown, extra: readonly string[] = []): void {
+    const serialized = JSON.stringify(result)
+    for (const secret of [
+      RESEND_API_KEY,
+      RESEND_TO,
+      'budi.santoso',
+      RESEND_OTP_TEXT,
+      '918273',
+      ...extra,
+    ]) {
+      expect(serialized).not.toContain(secret)
+    }
+  }
+
+  it('POSTs from, to[], subject and text to the Resend API with Bearer auth and a User-Agent', async () => {
+    const harness = createFetchHarness(() => jsonResponse({ id: RESEND_ID }))
+    const adapter = new ResendAdapter({ fetchImpl: harness.fetchImpl })
+
+    const result = await adapter.send(
+      resendRequest({
+        to: `  ${RESEND_TO}  `,
+        sender: `  ${RESEND_FROM}  `,
+        requestId: 'req-resend',
+        idempotencyKey: 'msg_resend_1:1',
+      }),
+    )
+
+    expect(result).toMatchObject({ ok: true, providerMessageId: RESEND_ID })
+
+    expect(harness.calls).toHaveLength(1)
+    const call = firstCall(harness)
+    expect(callUrl(call)).toBe('https://api.resend.com/emails')
+    expect(RESEND_SEND_EMAIL_URL).toBe('https://api.resend.com/emails')
+    expect(call.init?.method).toBe('POST')
+    expect(call.init?.redirect).toBe('manual')
+    expect(getHeader(call, 'authorization')).toBe(`Bearer ${RESEND_API_KEY}`)
+    expect(getHeader(call, 'content-type')).toBe('application/json')
+    expect(getHeader(call, 'accept')).toBe('application/json')
+    // Resend answers 403 to requests without a User-Agent.
+    expect(getHeader(call, 'user-agent')).toBe(RESEND_USER_AGENT)
+    expect(getHeader(call, 'idempotency-key')).toBe('msg_resend_1:1')
+    expect(getHeader(call, 'x-request-id')).toBe('req-resend')
+    expect(getHeader(call, 'traceparent')).toBe(TRACEPARENT)
+    expect(call.init?.signal).toBeInstanceOf(AbortSignal)
+
+    expect(parseJsonRecord(getBodyText(call))).toEqual({
+      from: RESEND_FROM,
+      to: [RESEND_TO],
+      subject: RESEND_OTP_SUBJECT,
+      text: RESEND_OTP_TEXT,
+    })
+  })
+
+  it('picks the OTP subject only for texts carrying an OTP code, "Notifikasi" otherwise', async () => {
+    expect(RESEND_OTP_SUBJECT).toBe('Kode Verifikasi OTP')
+    expect(RESEND_NOTIFICATION_SUBJECT).toBe('Notifikasi')
+
+    const cases: ReadonlyArray<{ readonly text: string; readonly subject: string }> =
+      [
+        { text: RESEND_OTP_TEXT, subject: RESEND_OTP_SUBJECT },
+        { text: 'Your OTP is 1234', subject: RESEND_OTP_SUBJECT },
+        { text: 'Kode verifikasi: 12345678', subject: RESEND_OTP_SUBJECT },
+        { text: 'Your verification code is 482913.', subject: RESEND_OTP_SUBJECT },
+        { text: 'Pesanan Anda sedang dikirim', subject: RESEND_NOTIFICATION_SUBJECT },
+        // Numbers without an OTP keyword are order ids, not codes.
+        { text: 'Pesanan 12345 sedang dikirim', subject: RESEND_NOTIFICATION_SUBJECT },
+        // Too short / too long to be a 4–8 digit code.
+        { text: 'Kode OTP 123', subject: RESEND_NOTIFICATION_SUBJECT },
+        { text: 'Kode OTP 123456789', subject: RESEND_NOTIFICATION_SUBJECT },
+        { text: 'OTP sudah kedaluwarsa', subject: RESEND_NOTIFICATION_SUBJECT },
+      ]
+
+    for (const testCase of cases) {
+      expect(resendSubjectFor(testCase.text), testCase.text).toBe(
+        testCase.subject,
+      )
+
+      const harness = createFetchHarness(() => jsonResponse({ id: RESEND_ID }))
+      await new ResendAdapter({ fetchImpl: harness.fetchImpl }).send(
+        resendRequest({ text: testCase.text }),
+      )
+      const body = parseJsonRecord(getBodyText(firstCall(harness)))
+      expect(body['subject'], testCase.text).toBe(testCase.subject)
+      expect(body['text'], testCase.text).toBe(testCase.text)
+    }
+  })
+
+  it('forwards Idempotency-Key only when it is header-safe and at most 256 characters', async () => {
+    const cases: ReadonlyArray<{
+      readonly idempotencyKey: string | undefined
+      readonly forwarded: string | null
+    }> = [
+      { idempotencyKey: undefined, forwarded: null },
+      { idempotencyKey: '   ', forwarded: null },
+      { idempotencyKey: 'key with space', forwarded: null },
+      { idempotencyKey: 'kéy', forwarded: null },
+      { idempotencyKey: 'k'.repeat(257), forwarded: null },
+      { idempotencyKey: 'k'.repeat(256), forwarded: 'k'.repeat(256) },
+      { idempotencyKey: 'welcome-user/123456789', forwarded: 'welcome-user/123456789' },
+    ]
+
+    for (const testCase of cases) {
+      const harness = createFetchHarness(() => jsonResponse({ id: RESEND_ID }))
+      const request = resendRequest()
+      const result = await new ResendAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(
+        testCase.idempotencyKey === undefined
+          ? request
+          : { ...request, idempotencyKey: testCase.idempotencyKey },
+      )
+
+      const label = String(testCase.idempotencyKey)
+      // An unusable key never blocks the send itself.
+      expect(result, label).toMatchObject({ ok: true })
+      expect(getHeader(firstCall(harness), 'idempotency-key'), label).toBe(
+        testCase.forwarded,
+      )
+    }
+  })
+
+  it('falls back to a resend_ id for 2xx bodies without a usable id', async () => {
+    const responders: ReadonlyArray<() => Response> = [
+      () => new Response(null, { status: 204 }),
+      () => new Response('<html>queued</html>', { status: 200 }),
+      () => jsonResponse(['not', 'an', 'object']),
+      () => jsonResponse({}),
+      () => jsonResponse({ id: '   ' }),
+      () => jsonResponse({ data: { id: 'nested-is-not-the-resend-shape' } }),
+    ]
+
+    for (const responder of responders) {
+      const harness = createFetchHarness(responder)
+      const result = await new ResendAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(resendRequest())
+
+      expect(result).toMatchObject({ ok: true })
+      if (!result.ok) throw new Error('Expected a successful Resend send')
+      expect(result.providerMessageId).toMatch(/^resend_/)
+      expectNoLeak(result)
+    }
+  })
+
+  it('treats a 2xx oversize body as success and cancels the stream', async () => {
+    const tracked = openStreamResponse(200, 'x'.repeat(65_537))
+    const harness = createFetchHarness(() => tracked.response)
+
+    const result = await new ResendAdapter({
+      fetchImpl: harness.fetchImpl,
+    }).send(resendRequest())
+
+    expect(result).toMatchObject({ ok: true })
+    if (!result.ok) throw new Error('Expected a successful Resend send')
+    expect(result.providerMessageId).toMatch(/^resend_/)
+    expect(tracked.canceled()).toBe(true)
+  })
+
+  it('rejects invalid credentials as non-retryable INVALID_CREDENTIALS without calling fetch', async () => {
+    const credentialCases: readonly unknown[] = [
+      undefined,
+      null,
+      'not-an-object',
+      [RESEND_API_KEY],
+      {},
+      { apiKey: '' },
+      { apiKey: '   ' },
+      { apiKey: 're_key with space' },
+      { apiKey: ` ${RESEND_API_KEY}` },
+      { apiKey: 're_kéy' },
+      { apiKey: 're_key\n' },
+      { apiKey: 'r'.repeat(1025) },
+      { apiKey: 12345 },
+      { token: RESEND_API_KEY },
+    ]
+
+    for (const credentials of credentialCases) {
+      const harness = createFetchHarness(() => jsonResponse({ id: 'never' }))
+      const result = await new ResendAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(resendRequest({ credentials }))
+
+      const label = JSON.stringify(credentials) ?? 'undefined'
+      expect(result, label).toMatchObject({
+        ok: false,
+        reason: 'INVALID_CREDENTIALS',
+        retryable: false,
+      })
+      expect(harness.calls, label).toHaveLength(0)
+      expectNoLeak(result, ['re_key with space', 're_kéy'])
+    }
+  })
+
+  it('rejects a missing or non-single-address recipient, message or sender without calling fetch', async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string
+      readonly overrides: Partial<ProviderMessageRequest>
+      readonly reason: ProviderFailureReason
+    }> = [
+      { label: 'blank to', overrides: { to: '   ' }, reason: 'MISSING_RECIPIENT' },
+      { label: 'WhatsApp number', overrides: { to: '+628123456789' }, reason: 'MISSING_RECIPIENT' },
+      { label: 'two recipients', overrides: { to: `${RESEND_TO}, other@example.com` }, reason: 'MISSING_RECIPIENT' },
+      { label: 'semicolon list', overrides: { to: `${RESEND_TO};other@example.com` }, reason: 'MISSING_RECIPIENT' },
+      { label: 'display name', overrides: { to: `Budi <${RESEND_TO}>` }, reason: 'MISSING_RECIPIENT' },
+      { label: 'inner space', overrides: { to: 'budi santoso@example.co.id' }, reason: 'MISSING_RECIPIENT' },
+      { label: 'two @', overrides: { to: 'budi@santoso@example.co.id' }, reason: 'MISSING_RECIPIENT' },
+      { label: 'over 254 chars', overrides: { to: `${'a'.repeat(250)}@example.com` }, reason: 'MISSING_RECIPIENT' },
+      { label: 'blank text', overrides: { text: '   ' }, reason: 'MISSING_MESSAGE' },
+      { label: 'blank sender', overrides: { sender: '  ' }, reason: 'MISSING_SENDER' },
+    ]
+
+    for (const testCase of cases) {
+      const harness = createFetchHarness(() => jsonResponse({ id: 'never' }))
+      const result = await new ResendAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(resendRequest(testCase.overrides))
+
+      expect(result, testCase.label).toMatchObject({
+        ok: false,
+        reason: testCase.reason,
+        retryable: false,
+      })
+      expect(harness.calls, testCase.label).toHaveLength(0)
+      expectNoLeak(result)
+    }
+  })
+
+  it('classifies HTTP failures for cooldown, retry and failover and never reads the error body', async () => {
+    const cases: ReadonlyArray<{
+      readonly status: number
+      readonly reason: ProviderFailureReason
+      readonly retryable: boolean
+    }> = [
+      { status: 429, reason: 'RATE_LIMITED', retryable: true },
+      { status: 408, reason: 'TIMEOUT', retryable: true },
+      { status: 500, reason: 'PROVIDER_SERVER_ERROR', retryable: true },
+      { status: 503, reason: 'PROVIDER_SERVER_ERROR', retryable: true },
+      { status: 401, reason: 'INVALID_CREDENTIALS', retryable: false },
+      { status: 403, reason: 'INVALID_CREDENTIALS', retryable: false },
+      { status: 400, reason: 'PROVIDER_REJECTED', retryable: false },
+      { status: 409, reason: 'PROVIDER_REJECTED', retryable: false },
+      { status: 422, reason: 'PROVIDER_REJECTED', retryable: false },
+    ]
+
+    for (const testCase of cases) {
+      const tracked = openStreamResponse(
+        testCase.status,
+        JSON.stringify({
+          statusCode: testCase.status,
+          name: 'validation_error',
+          message: `You can only send testing emails to ${RESEND_TO}. key=${RESEND_API_KEY}`,
+        }),
+      )
+      const harness = createFetchHarness(() => tracked.response)
+      const result = await new ResendAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(resendRequest())
+
+      expect(result, String(testCase.status)).toMatchObject({
+        ok: false,
+        reason: testCase.reason,
+        retryable: testCase.retryable,
+        providerStatus: testCase.status,
+      })
+      expect(tracked.canceled(), String(testCase.status)).toBe(true)
+      expectNoLeak(result, ['validation_error', 'testing emails'])
+    }
+  })
+
+  it('rejects redirect responses as retryable network failures and cancels the body', async () => {
+    const tracked = openStreamResponse(302, `<html>${RESEND_API_KEY}</html>`)
+    const harness = createFetchHarness(() => tracked.response)
+
+    const result = await new ResendAdapter({
+      fetchImpl: harness.fetchImpl,
+    }).send(resendRequest())
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'NETWORK_ERROR',
+      retryable: true,
+    })
+    expect(firstCall(harness).init?.redirect).toBe('manual')
+    expect(tracked.canceled()).toBe(true)
+    expectNoLeak(result)
+  })
+
+  it('classifies timeouts and network failures as retryable without leaking the error', async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string
+      readonly error: unknown
+      readonly reason: ProviderFailureReason
+    }> = [
+      {
+        label: 'AbortError',
+        error: new DOMException('The operation was aborted', 'AbortError'),
+        reason: 'TIMEOUT',
+      },
+      {
+        label: 'TimeoutError',
+        error: new DOMException('The operation timed out', 'TimeoutError'),
+        reason: 'TIMEOUT',
+      },
+      {
+        label: 'network TypeError',
+        error: new TypeError(`connect failed for ${RESEND_TO} ${RESEND_API_KEY}`),
+        reason: 'NETWORK_ERROR',
+      },
+    ]
+
+    for (const testCase of cases) {
+      const harness = createFetchHarness(() => {
+        throw testCase.error
+      })
+      const result = await new ResendAdapter({
+        fetchImpl: harness.fetchImpl,
+      }).send(resendRequest())
+
+      expect(result, testCase.label).toMatchObject({
+        ok: false,
+        reason: testCase.reason,
+        retryable: true,
+      })
+      expectNoLeak(result, ['connect failed'])
+    }
+  })
+
+  it('aborts a hanging Resend call through the hard fetch timeout', async () => {
+    const harness = createFetchHarness(
+      (call) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = call.init?.signal
+          if (signal === undefined || signal === null) {
+            reject(new Error('Expected a timeout signal'))
+            return
+          }
+          signal.addEventListener('abort', () => {
+            reject(signal.reason)
+          })
+        }),
+    )
+
+    const result = await new ResendAdapter({
+      fetchImpl: harness.fetchImpl,
+    }).send(resendRequest({ timeoutMs: 20 }))
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'TIMEOUT',
+      retryable: true,
+    })
+    expect(harness.calls).toHaveLength(1)
+  })
+})
+
 describe('createProviderAdapter registry (unit)', () => {
-  it('resolves all five ProviderType values to an adapter', () => {
+  it('resolves all six ProviderType values to an adapter', () => {
     const noNetwork = createFetchHarness(() => {
       throw new Error('Registry tests must not perform network I/O')
     })
@@ -1627,6 +2020,7 @@ describe('createProviderAdapter registry (unit)', () => {
       'waba',
       'email_webhook',
       'waha',
+      'resend',
     ]
 
     for (const providerType of providerTypes) {
@@ -1649,6 +2043,10 @@ describe('createProviderAdapter registry (unit)', () => {
     expect(
       createProviderAdapter('waha', { fetchImpl: noNetwork.fetchImpl }),
     ).toBeInstanceOf(WahaAdapter)
+    expect(
+      createProviderAdapter('resend', { fetchImpl: noNetwork.fetchImpl }),
+    ).toBeInstanceOf(ResendAdapter)
+    expect(noNetwork.calls).toHaveLength(0)
   })
 
   it('returns a structured non-retryable PROVIDER_NOT_IMPLEMENTED for waba', async () => {
@@ -2766,6 +3164,103 @@ describe('Channels HTTP + D1', () => {
       }
     })
 
+    it('registers a resend sender and stores the API key only as ciphertext', async () => {
+      const resendApiKey = 're_live_secret_api_key_0123456789'
+      const response = await testApp.request(
+        '/v1/channels/senders',
+        jsonInit(
+          'POST',
+          {
+            name: 'Resend sender',
+            providerType: 'resend',
+            senderIdentifier: '  Kuller OTP <otp@mail.example.com>  ',
+            credentials: { apiKey: resendApiKey },
+          },
+          KEY_A,
+        ),
+        env,
+      )
+
+      expect(response.status).toBe(201)
+      const body = await readJson<SenderBody>(response)
+      expect(body).toMatchObject({
+        name: 'Resend sender',
+        providerType: 'resend',
+        senderIdentifier: 'Kuller OTP <otp@mail.example.com>',
+        status: 'active',
+      })
+      expect(body).not.toHaveProperty('credentials')
+      expect(body).not.toHaveProperty('credentialsEnc')
+      expect(JSON.stringify(body)).not.toContain(resendApiKey)
+
+      const ciphertext = await selectSenderCredentials(body.id, TENANT_A)
+      if (ciphertext === null) throw new Error('Expected stored credentials')
+      expect(ciphertext).toMatch(/^v1\./)
+      expect(ciphertext).not.toContain(resendApiKey)
+
+      const plaintext = await decryptAesGcm(
+        ciphertext,
+        env.OTP_ENC_KEY,
+        senderAad(TENANT_A, body.id),
+      )
+      expect(JSON.parse(plaintext)).toEqual({ apiKey: resendApiKey })
+
+      const listResponse = await testApp.request(
+        '/v1/channels/senders',
+        keyedInit(KEY_A),
+        env,
+      )
+      expect(listResponse.status).toBe(200)
+      const listText = await listResponse.text()
+      expect(listText).toContain('"providerType":"resend"')
+      expect(listText).not.toContain(resendApiKey)
+    })
+
+    it('rejects invalid resend credentials with 422 and stores nothing', async () => {
+      const resendApiKey = 're_valid_but_rejected_alongside'
+      const cases: ReadonlyArray<{
+        readonly label: string
+        readonly credentials: unknown
+      }> = [
+        { label: 'empty API key', credentials: { apiKey: '' } },
+        { label: 'API key with a space', credentials: { apiKey: 're_bad key' } },
+        { label: 'API key with non-ASCII', credentials: { apiKey: 're_kéy' } },
+        { label: 'oversize API key', credentials: { apiKey: 'r'.repeat(1025) } },
+        { label: 'numeric API key', credentials: { apiKey: 12345 } },
+        { label: 'missing apiKey', credentials: {} },
+        { label: 'unknown credential field', credentials: { apiKey: resendApiKey, url: 'https://api.resend.com' } },
+        { label: 'missing credentials', credentials: undefined },
+      ]
+
+      for (const testCase of cases) {
+        const name = `Invalid Resend ${testCase.label}`
+        const response = await testApp.request(
+          '/v1/channels/senders',
+          jsonInit(
+            'POST',
+            {
+              name,
+              providerType: 'resend',
+              senderIdentifier: 'otp@mail.example.com',
+              credentials: testCase.credentials,
+            },
+            KEY_A,
+          ),
+          env,
+        )
+
+        expect(response.status, testCase.label).toBe(422)
+        const problem = await readJson<ProblemBody>(response)
+        expect(problem.code, testCase.label).toBe('VALIDATION')
+        expect(JSON.stringify(problem), testCase.label).not.toContain(
+          resendApiKey,
+        )
+        expect(await countSendersByName(TENANT_A, name), testCase.label).toBe(
+          0,
+        )
+      }
+    })
+
     it('rejects SSRF URLs, invalid Fonnte tokens and oversize WABA credentials with 422', async () => {
       const cases: ReadonlyArray<{
         readonly label: string
@@ -3483,6 +3978,112 @@ describe('Channels HTTP + D1', () => {
       await expect(
         service.hasActiveRoute(TENANT_B, 'otp'),
       ).resolves.toBe(false)
+    })
+
+    it('counts only senders whose provider serves the requested recipient channel', async () => {
+      await seedSender({
+        id: 'has-active-route-wa',
+        tenantId: TENANT_A,
+        providerType: 'waha',
+        credentialsEnc: 'unused-has-active-route-wa',
+      })
+      await seedSender({
+        id: 'has-active-route-email',
+        tenantId: TENANT_A,
+        providerType: 'email_webhook',
+        senderIdentifier: 'otp@hooks.example.com',
+        credentialsEnc: 'unused-has-active-route-email',
+      })
+      // otp: WhatsApp only. notification: email only.
+      await seedRoute({
+        id: 'has-active-route-wa-otp',
+        tenantId: TENANT_A,
+        purpose: 'otp',
+        priority: 1,
+        senderId: 'has-active-route-wa',
+      })
+      await seedRoute({
+        id: 'has-active-route-email-notif',
+        tenantId: TENANT_A,
+        purpose: 'notification',
+        priority: 1,
+        senderId: 'has-active-route-email',
+      })
+
+      const service = d1ChannelsService()
+
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'otp', 'whatsapp'),
+      ).resolves.toBe(true)
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'otp', 'email'),
+      ).resolves.toBe(false)
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'notification', 'email'),
+      ).resolves.toBe(true)
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'notification', 'whatsapp'),
+      ).resolves.toBe(false)
+      // Without a channel any active route counts (backwards compatible).
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'otp'),
+      ).resolves.toBe(true)
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'notification'),
+      ).resolves.toBe(true)
+      // The channel filter never widens tenant scope.
+      await expect(
+        service.hasActiveRoute(TENANT_B, 'notification', 'email'),
+      ).resolves.toBe(false)
+    })
+    it('counts a resend sender as an email route', async () => {
+      await seedSender({
+        id: 'has-active-route-resend',
+        tenantId: TENANT_A,
+        providerType: 'resend',
+        senderIdentifier: 'otp@mail.example.com',
+        credentialsEnc: 'unused-has-active-route-resend',
+      })
+      await seedRoute({
+        id: 'has-active-route-resend-otp',
+        tenantId: TENANT_A,
+        purpose: 'otp',
+        priority: 1,
+        senderId: 'has-active-route-resend',
+      })
+
+      const service = d1ChannelsService()
+
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'otp', 'email'),
+      ).resolves.toBe(true)
+      await expect(
+        service.hasActiveRoute(TENANT_A, 'otp', 'whatsapp'),
+      ).resolves.toBe(false)
+      await expect(
+        service.hasActiveRoute(TENANT_B, 'otp', 'email'),
+      ).resolves.toBe(false)
+    })
+  })
+
+  describe('providerDeliveryChannel', () => {
+    it('maps every provider to exactly one recipient channel', () => {
+      const mapping = Object.fromEntries(
+        (
+          ['mock_wa', 'fonnte', 'waba', 'waha', 'email_webhook', 'resend'] as const
+        ).map(
+          (providerType) => [providerType, providerDeliveryChannel(providerType)],
+        ),
+      )
+
+      expect(mapping).toEqual({
+        mock_wa: 'whatsapp',
+        fonnte: 'whatsapp',
+        waba: 'whatsapp',
+        waha: 'whatsapp',
+        email_webhook: 'email',
+        resend: 'email',
+      })
     })
   })
 

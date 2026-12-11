@@ -11,6 +11,7 @@ export { channelsRoutes } from './channels.routes'
 export { ChannelsService } from './channels.service'
 export { D1ChannelsRepo } from './channels.repo'
 export { createProviderAdapter } from './adapters/registry'
+export { providerDeliveryChannel } from './adapters/types'
 
 export type { ActiveRouteWithCredentials } from './channels.service'
 
@@ -39,6 +40,7 @@ export type {
 } from './channels.schemas'
 
 export type {
+  DeliveryChannel,
   MessageProvider,
   ProviderAdapter,
   ProviderAdapterOptions,

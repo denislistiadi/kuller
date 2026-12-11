@@ -16,10 +16,13 @@
  * - `waha`: `{ baseUrl, apiKey, session? }`, public `https://` base URL only
  *   (same SSRF guard, no credentials/query/fragment), header-safe API key and
  *   a session name defaulting to `"default"`.
+ * - `resend`: `{ apiKey }`, header-safe Resend API key. The endpoint is fixed
+ *   (`https://api.resend.com/emails`), so no URL is accepted.
  */
 
 import { z } from '@hono/zod-openapi'
 
+import { RESEND_MAX_API_KEY_LENGTH } from './adapters/resend.adapter'
 import {
   isHeaderSafeToken,
   parsePublicHttpsBaseUrl,
@@ -141,6 +144,20 @@ const wahaCredentialsSchema = z.strictObject({
     .describe('WAHA session name used to send messages.'),
 })
 
+const resendCredentialsSchema = z.strictObject({
+  apiKey: z
+    .string()
+    .min(1)
+    .max(RESEND_MAX_API_KEY_LENGTH)
+    .refine(
+      (value) => isHeaderSafeToken(value, RESEND_MAX_API_KEY_LENGTH),
+      'API key must be a header-safe printable ASCII value',
+    )
+    .describe(
+      'Resend API key (re_…) sent as Authorization: Bearer. Needs permission to send emails from the sender identifier domain.',
+    ),
+})
+
 const wabaCredentialsSchema = z
   .record(z.string(), z.unknown())
   .refine(
@@ -203,6 +220,11 @@ export const createSenderRequestSchema = z
       ...senderBaseShape,
       providerType: z.literal('waha'),
       credentials: wahaCredentialsSchema,
+    }),
+    z.strictObject({
+      ...senderBaseShape,
+      providerType: z.literal('resend'),
+      credentials: resendCredentialsSchema,
     }),
     z.strictObject({
       ...senderBaseShape,

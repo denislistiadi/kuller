@@ -50,6 +50,13 @@
       "when": 1796789068514,
       "tag": "0006_jittery_stranger",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796894488979,
+      "tag": "0007_optimal_fat_cobra",
+      "breakpoints": true
     }
   ]
 }

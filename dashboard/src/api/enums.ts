@@ -24,6 +24,7 @@ export const PROVIDER_TYPES = allOf<ProviderType>()([
   'fonnte',
   'waha',
   'email_webhook',
+  'resend',
   'waba',
 ])
 
@@ -32,6 +33,7 @@ export const PROVIDER_LABELS: Readonly<Record<ProviderType, string>> = {
   fonnte: 'Fonnte',
   waha: 'WAHA',
   email_webhook: 'Email Webhook',
+  resend: 'Resend',
   waba: 'WhatsApp Business API',
 }
 

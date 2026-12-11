@@ -19,12 +19,8 @@ import { useSenderDirectory } from '../composables/useSenderDirectory'
 import { useSessionHistory } from '../composables/useSessionHistory'
 import { useTopUp } from '../composables/useTopUp'
 import { useWalletBalance } from '../composables/useWalletBalance'
-import {
-  INDONESIAN_WA_HTML_PATTERN,
-  INDONESIAN_WA_PATTERN,
-  normalizeIndonesianPhone,
-} from '../lib/phone'
 import { newIdempotencyKey, randomOtp } from '../lib/random'
+import { EMAIL_RECIPIENT_MAX, normalizeRecipient, type RecipientKind } from '../lib/recipient'
 
 /** Limits mirror `Dispatch.SendOtpRequest` / `Dispatch.SendMessageRequest`. */
 const TTL_MAX = 300
@@ -62,6 +58,8 @@ const manualKey = ref('')
 const sending = ref(false)
 const sendError = shallowRef<unknown>(null)
 const toError = ref<string | null>(null)
+/** Live recipient kind of the current input (drives the channel hint). */
+const toKind = computed<RecipientKind | null>(() => normalizeRecipient(to.value).kind)
 
 interface Accepted {
   readonly response: MessageAcceptedResponse
@@ -91,12 +89,23 @@ const idempotencyModel = computed<'auto' | 'manual' | null>({
 
 const endpoint = computed(() => (purpose.value === 'otp' ? 'POST /v1/otp/send' : 'POST /v1/messages/send'))
 
+/**
+ * Mirrors the API: `+628…` WhatsApp number or email address. The API also
+ * refuses a recipient whose channel has no active route (NO_ACTIVE_CHANNEL).
+ */
 function normalizeTo(): void {
   if (to.value.trim().length === 0) return
-  to.value = normalizeIndonesianPhone(to.value)
-  toError.value = INDONESIAN_WA_PATTERN.test(to.value)
-    ? null
-    : 'Format harus +628… (contoh +6281234567890).'
+
+  const recipient = normalizeRecipient(to.value)
+  to.value = recipient.value
+
+  if (recipient.kind !== null) {
+    toError.value = null
+  } else if (recipient.value.includes('@')) {
+    toError.value = `Alamat email tidak valid (contoh nama@domain.com, maks ${EMAIL_RECIPIENT_MAX} karakter).`
+  } else {
+    toError.value = 'Format harus nomor WhatsApp +628… (contoh +6281234567890) atau alamat email.'
+  }
 }
 
 async function send(): Promise<void> {
@@ -207,17 +216,26 @@ onMounted(() => {
           <input
             id="pg-to"
             v-model="to"
-            type="tel"
-            inputmode="tel"
+            type="text"
             class="input num"
             :class="{ 'input-invalid': toError }"
             required
-            :pattern="INDONESIAN_WA_HTML_PATTERN"
-            placeholder="+6281234567890"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-describedby="pg-to-hint"
+            placeholder="+6281234567890 atau nama@domain.com"
             @blur="normalizeTo"
           />
-          <p v-if="toError" class="field-error">{{ toError }}</p>
-          <p v-else class="help">WhatsApp <code>+628…</code> — input <code>08…</code> dirapikan otomatis.</p>
+          <p v-if="toError" id="pg-to-hint" class="field-error">{{ toError }}</p>
+          <p v-else-if="toKind === 'email'" id="pg-to-hint" class="help">
+            Email — hanya dikirim lewat sender email (<code>email_webhook</code> atau <code>resend</code>) di route purpose ini.
+          </p>
+          <p v-else-if="toKind === 'whatsapp'" id="pg-to-hint" class="help">
+            WhatsApp — hanya dikirim lewat sender WhatsApp di route purpose ini.
+          </p>
+          <p v-else id="pg-to-hint" class="help">
+            WhatsApp <code>+628…</code> (input <code>08…</code> dirapikan otomatis) atau alamat email.
+          </p>
         </div>
 
         <Transition

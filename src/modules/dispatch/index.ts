@@ -13,6 +13,7 @@ export {
   dispatchPayloadAad,
   dispatchRecipientAad,
   maskRecipient,
+  recipientDeliveryChannel,
   renderDispatchText,
 } from './dispatch.service'
 export { D1DispatchRepo } from './dispatch.repo'
